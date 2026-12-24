@@ -30,6 +30,11 @@ jobs:
       - uses: actions/checkout@v4
 
       - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          # 与 build.yml 一致：清空 action 默认的 RUSTFLAGS=-D warnings，
+          # 否则 vendor/agent-companion 快照在 linux cfg 下的 dead_code
+          # 告警会被全局升级为错误。自有代码告警由显式 clippy -- -D warnings 把关。
+          rustflags: ""
 
       # 与 build.yml 分开的 key 前缀（那边是 release profile 产物），
       # restore-keys 回落到它的缓存，以复用依赖编译产物。
@@ -78,6 +83,9 @@ jobs:
           # 下方已有显式 actions/cache@v4 缓存 target，关闭该 action 自带的
           # Swatinem/rust-cache，避免两套缓存交叉污染 target/debug。
           cache: false
+          # 清空默认 RUSTFLAGS=-D warnings：vendor/agent-companion 快照在 linux cfg
+          # 下有 dead_code 告警，自有代码告警由显式 clippy -- -D warnings 把关。
+          rustflags: ""
 
       # lint 要 clippy/test wb-switch-rust（含 tauri），Linux 上需 webkit2gtk 等系统库。
       - name: Install Linux system dependencies
