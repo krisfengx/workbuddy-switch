@@ -236,15 +236,31 @@ jobs:
         if: vars.PUBLISH_APP != 'false'
         shell: bash
         env:
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           AGENT_COMPANION_TARGET: ${{ matrix.target }}
           VER: ${{ needs.select-matrix.outputs.version }}
+          REL_MODE: ${{ inputs.release_mode }}
+          UPDATER_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          UPDATER_KEY_PASS: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           BUNDLE_ROOT="target/${{ matrix.target }}/release/bundle"
           # cargo cache 会保留旧 NSIS/DMG/AppImage；不清理就会把 0.1.17 一类产物带进 Release。
           rm -rf "$BUNDLE_ROOT"
-          npm run tauri -- build --target ${{ matrix.target }} --bundles ${{ matrix.bundles }}
+          EXTRA_CONFIG=""
+          if [ "$REL_MODE" = "build-only" ]; then
+            # 仅打包测试：关闭 updater 产物生成与签名，无需配置任何签名密钥。
+            # 用 --config 合并配置，使 CLI 侧与 tauri-build 侧都跳过 updater 产物。
+            EXTRA_CONFIG='--config {"bundle":{"createUpdaterArtifacts":false}}'
+            unset TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD
+          else
+            if [ -z "$UPDATER_KEY" ]; then
+              echo "error: 发布模式（release_mode=$REL_MODE）需要配置仓库 Secret TAURI_SIGNING_PRIVATE_KEY。" >&2
+              echo "请到 GitHub 仓库 Settings → Secrets and variables → Actions 配置，或改用 release_mode=build-only 仅打包测试。" >&2
+              exit 1
+            fi
+            export TAURI_SIGNING_PRIVATE_KEY="$UPDATER_KEY"
+            export TAURI_SIGNING_PRIVATE_KEY_PASSWORD="$UPDATER_KEY_PASS"
+          fi
+          npm run tauri -- build --target ${{ matrix.target }} --bundles ${{ matrix.bundles }} $EXTRA_CONFIG
           echo "bundle after build:"
           find "$BUNDLE_ROOT" -type f | sort || true
           if [ "${{ matrix.bundles }}" = "nsis" ]; then
@@ -267,7 +283,7 @@ jobs:
           fi
 
       - name: Generate updater manifest
-        if: matrix.update_arch != '' && vars.PUBLISH_APP != 'false' && inputs.allow_auto_update
+        if: matrix.update_arch != '' && vars.PUBLISH_APP != 'false' && inputs.allow_auto_update && inputs.release_mode != 'build-only'
         shell: bash
         env:
           UPDATE_OS: ${{ matrix.update_os }}
