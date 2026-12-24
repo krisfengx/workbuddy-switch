@@ -55,3 +55,7 @@ npm/platform/*/bin/
 .grok/
 /.workbuddy/
 /AGENTS.md
+
+# Python bytecode
+__pycache__/
+*.pyc
