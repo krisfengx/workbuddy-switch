@@ -1,11 +1,8 @@
 name: test
 
-# 测试必须独立于发布流程：build.yml 仅由 workflow_dispatch 手动触发，
-# 测试若挂在它下面，就只在发版时执行——2026-09 的 Windows「os error 5」回归
-# 正是这样漏到 0.1.43 的。本 workflow 在 push 与 PR 上即触发。
+# 本仓库所有 workflow 均为手动触发（workflow_dispatch），push / PR / tag 不自动运行。
+# 需要跑测试时在 Actions → test → Run workflow 手动触发。
 on:
-  push:
-  pull_request:
   workflow_dispatch:
 
 permissions:
