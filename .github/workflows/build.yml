@@ -162,6 +162,14 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
 
+      # 打包前把 Cargo.toml / tauri.conf.json / package.json 同步为目标版本号，
+      # 否则安装包文件名仍是仓库默认版本（如 0.1.62），与 VER 校验不一致。
+      - name: Sync version
+        shell: bash
+        env:
+          VER: ${{ needs.select-matrix.outputs.version }}
+        run: python3 scripts/sync-version.py "$VER"
+
       # 前端构建产物（CLI 二进制 rust-embed 嵌入 + Tauri App 使用）
       - name: Build frontend
         run: |
