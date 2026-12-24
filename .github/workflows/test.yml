@@ -74,6 +74,10 @@ jobs:
           cache: npm
 
       - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          # 下方已有显式 actions/cache@v4 缓存 target，关闭该 action 自带的
+          # Swatinem/rust-cache，避免两套缓存交叉污染 target/debug。
+          cache: false
 
       # lint 要 clippy/test wb-switch-rust（含 tauri），Linux 上需 webkit2gtk 等系统库。
       - name: Install Linux system dependencies
@@ -103,10 +107,13 @@ jobs:
 
       # tauri-build 还要求 externalBin 存在。这里只放占位文件让编译检查通过；
       # 真实 runtime 由 build.yml（发版）与 scripts/prepare-agent-companion.mjs 产出。
+      # 同时清理 target 下可能残留的同名目录（copy_binaries 期望目标是文件，
+      # 若缓存中恰好有 agent-studio-runtime 目录会导致 remove_file 报 Is a directory）。
       - name: Stub companion runtime binary
         run: |
           mkdir -p src-tauri/binaries
           touch "src-tauri/binaries/agent-studio-runtime-$(rustc -vV | sed -n "s/^host: //p")"
+          rm -rf target/debug/agent-studio-runtime
 
       - name: Check formatting
         run: cargo fmt --check -p wb-switch-core -p wb-switch-server -p wb-switch-rust
