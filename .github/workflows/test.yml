@@ -11,7 +11,7 @@ permissions:
   contents: read
 
 # 不设 concurrency.cancel-in-progress：本 workflow 被 build.yml 通过 workflow_call
-# 复用时，同名 group 会误取消同一次运行内的其它门控作业（lint / macos-14）。
+# 复用时，同名 group 会误取消同一次运行内的其它门控作业。
 # 全部手动触发，无需自动取消进行中的运行。
 
 jobs:
@@ -19,11 +19,11 @@ jobs:
     name: cargo test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
-      # 三平台结果一次跑齐：任一平台失败不阻塞其余平台出结果。
+      # 两平台结果一次跑齐：任一平台失败不阻塞其余平台出结果。
+      # 当前账户的 macOS runner 不可用（作业 steps=0 即被取消），暂不纳入 matrix。
       fail-fast: false
       matrix:
         os:
-          - macos-14
           - ubuntu-latest
           - windows-latest
     steps:
@@ -51,7 +51,7 @@ jobs:
       - name: Run tests
         run: cargo test -p wb-switch-core
 
-      # linux 专属 cfg 分支只在 ubuntu 上展开（macOS 侧由 lint job 覆盖）。
+      # linux 专属 cfg 分支只在 ubuntu 上展开（其它 OS 分支由 lint job 覆盖）。
       # rust-embed 要求 #[folder] 目录存在，先建 dist 占位（前端产物由 build.yml 产出）。
       - name: Clippy (linux cfg)
         if: runner.os == 'Linux'
@@ -59,13 +59,12 @@ jobs:
           mkdir -p dist
           cargo clippy -p wb-switch-core -p wb-switch-server --all-targets --no-deps -- -D warnings
 
-  # 前端类型、格式与 lint 门禁。跑在 macOS 上：clippy 按宿主平台展开 cfg 分支，
-  # 与开发者本机一致，本地全绿即 CI 全绿。linux 专属分支由 rust-tests 的 ubuntu
-  # job 覆盖，windows 分支暂未纳入。
+  # 前端类型、格式与 lint 门禁。跑在 ubuntu-latest：clippy 按宿主平台展开 linux cfg 分支，
+  # windows 分支由 rust-tests 的 windows-latest job 覆盖；macOS runner 当前账户不可用，暂未纳入。
   # clippy 必须带 --no-deps：vendor/agent-companion 是 path 依赖快照，其告警不归本仓库。
   lint:
     name: lint (tsc + fmt + clippy + server tests)
-    runs-on: macos-14
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
@@ -75,6 +74,12 @@ jobs:
           cache: npm
 
       - uses: actions-rust-lang/setup-rust-toolchain@v1
+
+      # lint 要 clippy/test wb-switch-rust（含 tauri），Linux 上需 webkit2gtk 等系统库。
+      - name: Install Linux system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
 
       # 与 rust-tests 相同的 key 前缀，直接复用依赖编译产物。
       - name: Cache cargo
