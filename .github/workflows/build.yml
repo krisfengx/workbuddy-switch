@@ -10,10 +10,13 @@ on:
         type: string
         required: true
       platform:
-        description: "Platforms to build: all (win-x64 + linux-x64), or one/comma-separated of win-x64, linux-x64 (e.g. win-x64,linux-x64)."
-        type: string
+        description: "Platforms to build: all = Windows + Linux."
+        type: choice
         default: all
-        required: true
+        options:
+          - all
+          - win-x64
+          - linux-x64
       release_mode:
         description: "build-only = artifacts only (no tag/Release); prerelease / stable = tag v<version> + GitHub Release."
         type: choice
