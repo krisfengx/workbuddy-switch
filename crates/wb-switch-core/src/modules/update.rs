@@ -19,7 +19,7 @@ use crate::modules::config::{
 
 /// 应用当前版本（来自 Cargo.toml package.version）。
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const GITHUB_OWNER: &str = "changexbc";
+pub const GITHUB_OWNER: &str = "krisfengx";
 pub const GITHUB_REPO: &str = "workbuddy-switch";
 
 /// 成功结果缓存有效期（6 小时）。自动轮询（30 分钟）命中缓存，不发网络请求；
@@ -65,8 +65,9 @@ pub fn load_github_config() -> Value {
             }
         }
     }
-    // 旧版本截图/配置曾使用 changexbc/wb-switch；迁移到实际公开仓库。
-    if owner == "changexbc" && repo == "wb-switch" {
+    // 旧版本曾使用上游 changexbc/workbuddy-switch（上游已删库），迁移到当前维护仓库。
+    if owner == "changexbc" {
+        owner = GITHUB_OWNER.to_string();
         repo = GITHUB_REPO.to_string();
         should_normalize = true;
     }

@@ -1,9 +1,11 @@
 name: test
 
-# 本仓库所有 workflow 均为手动触发（workflow_dispatch），push / PR / tag 不自动运行。
-# 需要跑测试时在 Actions → test → Run workflow 手动触发。
+# 本仓库所有 workflow 均由手动触发（workflow_dispatch），push / PR / tag 不自动运行。
+# 可单独在 Actions → test → Run workflow 运行；也被 build.yml 通过 workflow_call 复用，
+# 作为「build 前自动检查 test 通过」的门控。
 on:
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read

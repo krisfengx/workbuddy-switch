@@ -1,10 +1,16 @@
 name: build
 
+# 全部手动触发（workflow_dispatch），push / PR / tag 不自动运行。
+# 触发后先通过 workflow_call 复用 test.yml 作为质量门控，测试全绿才继续打包。
 on:
   workflow_dispatch:
     inputs:
+      version:
+        description: "Release version (for example, 0.1.63), no leading v. Sets the tag, Release, npm and app version."
+        type: string
+        required: true
       platform:
-        description: "Which platform to build. win-x64 produces a test installer without a GitHub Release."
+        description: "Which platform to build."
         type: choice
         default: all
         options:
@@ -13,24 +19,47 @@ on:
           - mac-arm64
           - mac-x64
           - linux-x64
+      release_mode:
+        description: "build-only = artifacts only (no tag/Release); prerelease / stable = tag v<version> + GitHub Release."
+        type: choice
+        default: build-only
+        options:
+          - build-only
+          - prerelease
+          - stable
+      publish_npm:
+        description: "Publish CLI packages to npm (only when release_mode is prerelease or stable)."
+        type: boolean
+        default: false
+      allow_auto_update:
+        description: "Generate signed updater manifests so installed apps can auto-update."
+        type: boolean
+        default: true
 
 permissions:
   contents: write
 
 jobs:
+  gate-tests:
+    name: Gate / tests
+    uses: ./.github/workflows/test.yml
+
   select-matrix:
-    name: Select platforms
+    name: Select platforms & version
+    needs: gate-tests
     runs-on: ubuntu-latest
     outputs:
       matrix: ${{ steps.set.outputs.matrix }}
+      version: ${{ steps.set.outputs.version }}
     steps:
       - id: set
         env:
           EVENT_NAME: ${{ github.event_name }}
           PLATFORM: ${{ inputs.platform }}
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
           python3 - <<'PY'
-          import json, os
+          import json, os, re
           all_platforms = [
               {
                   "name": "mac-arm64",
@@ -89,12 +118,18 @@ jobs:
               selected = [p for p in all_platforms if p["name"] == platform]
               if not selected:
                   raise SystemExit(f"unknown platform: {platform}")
+          ver = (os.environ.get("INPUT_VERSION") or "").strip()
+          if ver.startswith("v"):
+              ver = ver[1:]
+          if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.-]+)?", ver):
+              raise SystemExit(f"invalid version: {ver!r} (expected e.g. 0.1.63)")
           matrix = json.dumps({"include": selected})
           out = os.environ["GITHUB_OUTPUT"]
           with open(out, "a", encoding="utf-8") as f:
               f.write("matrix<<EOF\n")
               f.write(matrix + "\n")
               f.write("EOF\n")
+              f.write(f"version={ver}\n")
           PY
 
   build:
@@ -154,6 +189,14 @@ jobs:
             "dmgbuild==1.6.7"
           echo "$DMGBUILD_VENV/bin" >> "$GITHUB_PATH"
 
+      # 把手动输入的版本号同步到各版本文件（仅 CI 工作区，不提交），
+      # 确保 Cargo.toml / tauri.conf.json / package.json / npm 包与 tag/Release 一致。
+      - name: Sync version
+        env:
+          VER: ${{ needs.select-matrix.outputs.version }}
+        shell: bash
+        run: python3 scripts/sync-version.py "$VER"
+
       # 前端构建产物（CLI 二进制 rust-embed 嵌入 + Tauri App 使用）
       - name: Build frontend
         run: |
@@ -168,18 +211,16 @@ jobs:
           mkdir -p dist-bin
 
       # 打包本平台包并发布到 npm（CLI 二进制走 npm registry，Release 只留桌面 App）
-      # 仅 tag 发布；手动触发（例如只打 Windows 试装包）不得 npm publish。
-      # 仓库变量 PUBLISH_NPM=false 时整段跳过：registry 维护/故障期间仍可把桌面 App 发出去，
-      # 恢复后把变量改回 true 重跑本工作流即可补发 npm（脚本幂等，Release 资产会覆盖）。
+      # 仅 release_mode 非 build-only 且勾选 publish_npm 时发布；
+      # 仓库变量 PUBLISH_NPM=false 时整段跳过（registry 维护/故障期间仍可发桌面 App）。
       - name: Publish platform package
-        if: startsWith(github.ref, 'refs/tags/v') && vars.PUBLISH_NPM != 'false'
+        if: inputs.release_mode != 'build-only' && inputs.publish_npm && vars.PUBLISH_NPM != 'false'
         shell: bash
         env:
           NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+          VER: ${{ needs.select-matrix.outputs.version }}
         run: |
           PKG_DIR="npm/platform/workbuddy-switch-${{ matrix.platform_tag }}"
-          # 用 tag 版本同步 platform 包版本（git 里的可能滞后）
-          VER="${GITHUB_REF_NAME#v}"
           perl -pi -e "s/\"version\": \"[0-9.]+\"/\"version\": \"$VER\"/" "$PKG_DIR/package.json"
           mkdir -p "$PKG_DIR/bin"
           SRC="target/${{ matrix.target }}/release/wb-switch"
@@ -190,8 +231,7 @@ jobs:
           npm publish --access public --registry=https://registry.npmjs.org
 
       # 桌面 App（mac app / nsis exe / deb + AppImage）
-      # 仓库变量 PUBLISH_APP=false 时整段跳过：纯 npm/CLI 改动可只发 npm 不发桌面 App；
-      # 恢复为 true 后重跑本工作流即可幂等补发（与 PUBLISH_NPM 对称）。
+      # 仓库变量 PUBLISH_APP=false 时整段跳过：纯 npm/CLI 改动可只发 npm 不发桌面 App。
       - name: Build desktop app
         if: vars.PUBLISH_APP != 'false'
         shell: bash
@@ -199,11 +239,8 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           AGENT_COMPANION_TARGET: ${{ matrix.target }}
+          VER: ${{ needs.select-matrix.outputs.version }}
         run: |
-          VER="${GITHUB_REF_NAME#v}"
-          if ! [[ "$VER" =~ ^[0-9] ]]; then
-            VER=$(grep '^version' src-tauri/Cargo.toml | head -1 | sed 's/.*"\(.*\)"/\1/')
-          fi
           BUNDLE_ROOT="target/${{ matrix.target }}/release/bundle"
           # cargo cache 会保留旧 NSIS/DMG/AppImage；不清理就会把 0.1.17 一类产物带进 Release。
           rm -rf "$BUNDLE_ROOT"
@@ -230,18 +267,15 @@ jobs:
           fi
 
       - name: Generate updater manifest
-        if: matrix.update_arch != '' && vars.PUBLISH_APP != 'false'
+        if: matrix.update_arch != '' && vars.PUBLISH_APP != 'false' && inputs.allow_auto_update
         shell: bash
         env:
           UPDATE_OS: ${{ matrix.update_os }}
           UPDATE_ARCH: ${{ matrix.update_arch }}
           UPDATE_ARCHIVE_NAME: ${{ matrix.update_archive_name }}
           BUNDLE_DIR: target/${{ matrix.target }}/release/bundle/${{ matrix.update_bundle }}
+          VER: ${{ needs.select-matrix.outputs.version }}
         run: |
-          VER="${GITHUB_REF_NAME#v}"
-          if ! [[ "$VER" =~ ^[0-9] ]]; then
-            VER=$(grep '^version' src-tauri/Cargo.toml | head -1 | sed 's/.*"\(.*\)"/\1/')
-          fi
           echo "updater bundle dir: $BUNDLE_DIR (version $VER)"
           ls -la "$BUNDLE_DIR" || true
           if [ "$UPDATE_OS" = "linux" ]; then
@@ -269,12 +303,12 @@ jobs:
               UPDATE_KEYS="linux-${UPDATE_ARCH}-appimage linux-${UPDATE_ARCH}" \
               UPDATE_ARCHIVE_NAME="workbuddy-switch-linux-${UPDATE_ARCH}.AppImage" \
               UPDATE_JSON_NAME="latest-linux-${UPDATE_ARCH}.json" \
-              BUNDLE_DIR="$LINUX_ROOT/appimage" sh scripts/gen-update-json.sh
+              BUNDLE_DIR="$LINUX_ROOT/appimage" sh scripts/gen-update-json.sh "${{ github.repository_owner }}" "${{ github.event.repository.name }}"
             UPDATE_VERSION="$VER" UPDATE_OS=linux UPDATE_ARCH="$UPDATE_ARCH" UPDATE_BUNDLE=deb \
               UPDATE_KEYS="linux-${UPDATE_ARCH}-deb" \
               UPDATE_ARCHIVE_NAME="workbuddy-switch-linux-${UPDATE_ARCH}.deb" \
               UPDATE_JSON_NAME="latest-linux-deb-${UPDATE_ARCH}.json" \
-              BUNDLE_DIR="$LINUX_ROOT/deb" sh scripts/gen-update-json.sh
+              BUNDLE_DIR="$LINUX_ROOT/deb" sh scripts/gen-update-json.sh "${{ github.repository_owner }}" "${{ github.event.repository.name }}"
             cp "$LINUX_ROOT/appimage/latest-linux-${UPDATE_ARCH}.json" dist-bin/
             cp "$LINUX_ROOT/deb/latest-linux-deb-${UPDATE_ARCH}.json" dist-bin/
             exit 0
@@ -299,7 +333,7 @@ jobs:
           if [ "$UPDATE_OS" = "windows" ]; then
             cmp -s "dist-bin/$UPDATE_ARCHIVE_NAME" "dist-bin/workbuddy-switch_${VER}_x64-setup.exe"
           fi
-          UPDATE_VERSION="$VER" sh scripts/gen-update-json.sh
+          UPDATE_VERSION="$VER" sh scripts/gen-update-json.sh "${{ github.repository_owner }}" "${{ github.event.repository.name }}"
           MANIFEST="$BUNDLE_DIR/latest-${UPDATE_OS}-${UPDATE_ARCH}.json"
           test -f "$MANIFEST"
           cp "$MANIFEST" dist-bin/
@@ -314,14 +348,18 @@ jobs:
   # 所有平台包发布成功后，发布主包（optionalDependencies 引用平台包）
   publish-main:
     name: Publish npm main package
-    needs: build
-    if: startsWith(github.ref, 'refs/tags/v') && vars.PUBLISH_NPM != 'false'
+    needs: [build, select-matrix]
+    if: inputs.release_mode != 'build-only' && inputs.publish_npm && vars.PUBLISH_NPM != 'false'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 20
+      - name: Sync version
+        env:
+          VER: ${{ needs.select-matrix.outputs.version }}
+        run: python3 scripts/sync-version.py "$VER"
       - name: Publish main package
         env:
           NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
@@ -332,8 +370,8 @@ jobs:
 
   release:
     name: Publish release assets
-    needs: build
-    if: startsWith(github.ref, 'refs/tags/v') && vars.PUBLISH_APP != 'false'
+    needs: [build, select-matrix]
+    if: inputs.release_mode != 'build-only' && vars.PUBLISH_APP != 'false'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -344,12 +382,18 @@ jobs:
           merge-multiple: true
 
       - name: Merge updater manifests
+        if: inputs.allow_auto_update
         env:
-          # 缺平台是静默故障（Linux 曾因此 18 个版本收不到更新），合并后强制校验键齐全
-          REQUIRED_PLATFORMS: darwin-aarch64,darwin-x86_64,windows-x86_64-nsis,windows-x86_64,linux-x86_64,linux-x86_64-deb,linux-x86_64-appimage
+          # 缺平台是静默故障（Linux 曾因此 18 个版本收不到更新），
+          # 全平台构建时合并后强制校验键齐全；仅构建单平台时跳过该校验。
+          REQUIRED_PLATFORMS: ${{ inputs.platform == 'all' && 'darwin-aarch64,darwin-x86_64,windows-x86_64-nsis,windows-x86_64,linux-x86_64,linux-x86_64-deb,linux-x86_64-appimage' || '' }}
         run: python3 scripts/merge-update-manifests.py artifacts
 
       - name: Upload to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: v${{ needs.select-matrix.outputs.version }}
+          name: v${{ needs.select-matrix.outputs.version }}
+          prerelease: ${{ inputs.release_mode == 'prerelease' }}
+          make_latest: ${{ inputs.release_mode == 'stable' }}
           files: artifacts/*
