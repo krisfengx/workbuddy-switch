@@ -10,9 +10,9 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+# 不设 concurrency.cancel-in-progress：本 workflow 被 build.yml 通过 workflow_call
+# 复用时，同名 group 会误取消同一次运行内的其它门控作业（lint / macos-14）。
+# 全部手动触发，无需自动取消进行中的运行。
 
 jobs:
   rust-tests:
