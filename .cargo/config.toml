@@ -1,0 +1,5 @@
+# 本机 MSYS2 binutils 16.2.0 在 Windows GNU 工具链链接 Tauri DLL 时，
+# 会把依赖静态库符号一并导出，导致 `export ordinal too large` 链接失败。
+# 只导出本 crate 的符号即可规避，不影响 Tauri 命令导出。
+[target.x86_64-pc-windows-gnu]
+rustflags = ["-C", "link-arg=-Wl,--exclude-libs,ALL"]
