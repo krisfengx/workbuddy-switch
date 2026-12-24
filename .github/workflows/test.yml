@@ -119,7 +119,13 @@ jobs:
         run: cargo fmt --check -p wb-switch-core -p wb-switch-server -p wb-switch-rust
 
       - name: Clippy
-        run: cargo clippy -p wb-switch-core -p wb-switch-server -p wb-switch-rust --all-targets --no-deps -- -D warnings
+        run: |
+          # tauri-build copy_binaries 会把 sidecar 复制到 target/debug/agent-studio-runtime，
+          # 若缓存中该路径是目录则 remove_file 报 Is a directory；紧邻 clippy 前清理。
+          echo "agent-studio-runtime paths before clippy:"
+          find target -maxdepth 3 -name 'agent-studio-runtime*' -printf '%y %p\n' 2>/dev/null || true
+          rm -rf target/debug/agent-studio-runtime
+          cargo clippy -p wb-switch-core -p wb-switch-server -p wb-switch-rust --all-targets --no-deps -- -D warnings
 
       # server 的 8 个测试此前从不运行（rust-tests 只覆盖 core）。
       - name: Server tests
