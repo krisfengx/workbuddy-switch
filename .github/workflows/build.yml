@@ -10,7 +10,7 @@ on:
         type: string
         required: true
       platform:
-        description: "Platforms to build: all, or one/comma-separated of win-x64, linux-x64, mac-arm64, mac-x64 (e.g. win-x64 or win-x64,linux-x64)."
+        description: "Platforms to build: all (win-x64 + linux-x64), or one/comma-separated of win-x64, linux-x64 (e.g. win-x64,linux-x64)."
         type: string
         default: all
         required: true
@@ -70,30 +70,6 @@ jobs:
           python3 - <<'PY'
           import json, os, re
           all_platforms = [
-              {
-                  "name": "mac-arm64",
-                  "os": "macos-14",
-                  "target": "aarch64-apple-darwin",
-                  "cli_bin": "wb-switch-darwin-arm64",
-                  "platform_tag": "darwin-arm64",
-                  "bundles": "app",
-                  "update_os": "macos",
-                  "update_arch": "aarch64",
-                  "update_bundle": "macos",
-                  "update_archive_name": "workbuddy-switch-macos-aarch64.app.tar.gz",
-              },
-              {
-                  "name": "mac-x64",
-                  "os": "macos-14",
-                  "target": "x86_64-apple-darwin",
-                  "cli_bin": "wb-switch-darwin-x64",
-                  "platform_tag": "darwin-x64",
-                  "bundles": "app",
-                  "update_os": "macos",
-                  "update_arch": "x86_64",
-                  "update_bundle": "macos",
-                  "update_archive_name": "workbuddy-switch-macos-x86_64.app.tar.gz",
-              },
               {
                   "name": "win-x64",
                   "os": "windows-latest",
@@ -183,32 +159,6 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
 
-      # dmgbuild writes Finder metadata without opening Finder, so DMGs keep
-      # their large icons and drag arrow in headless macOS runners.
-      - name: Set up Python for dmgbuild
-        if: runner.os == 'macOS'
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-
-      - name: Install dmgbuild (macOS only)
-        if: runner.os == 'macOS'
-        shell: bash
-        run: |
-          DMGBUILD_VENV="$RUNNER_TEMP/dmgbuild-venv"
-          python3 -m venv "$DMGBUILD_VENV"
-          "$DMGBUILD_VENV/bin/python" -m pip install --disable-pip-version-check --no-input \
-            "dmgbuild==1.6.7"
-          echo "$DMGBUILD_VENV/bin" >> "$GITHUB_PATH"
-
-      # 把手动输入的版本号同步到各版本文件（仅 CI 工作区，不提交），
-      # 确保 Cargo.toml / tauri.conf.json / package.json / npm 包与 tag/Release 一致。
-      - name: Sync version
-        env:
-          VER: ${{ needs.select-matrix.outputs.version }}
-        shell: bash
-        run: python3 scripts/sync-version.py "$VER"
-
       # 前端构建产物（CLI 二进制 rust-embed 嵌入 + Tauri App 使用）
       - name: Build frontend
         run: |
@@ -222,7 +172,7 @@ jobs:
           cargo build -p wb-switch-server --release --target ${{ matrix.target }}
           mkdir -p dist-bin
 
-      # 桌面 App（mac app / nsis exe / deb + AppImage）
+      # 桌面 App（nsis exe / deb + AppImage）
       # 仓库变量 PUBLISH_APP=false 时整段跳过：纯 npm/CLI 改动可只发 npm 不发桌面 App。
       - name: Build desktop app
         if: vars.PUBLISH_APP != 'false'
@@ -235,7 +185,7 @@ jobs:
           UPDATER_KEY_PASS: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           BUNDLE_ROOT="target/${{ matrix.target }}/release/bundle"
-          # cargo cache 会保留旧 NSIS/DMG/AppImage；不清理就会把 0.1.17 一类产物带进 Release。
+          # cargo cache 会保留旧 NSIS/AppImage；不清理就会把旧产物带进 Release。
           rm -rf "$BUNDLE_ROOT"
           EXTRA_CONFIG=""
           if [ "$REL_MODE" = "build-only" ]; then
@@ -265,14 +215,9 @@ jobs:
             test -f "$BUNDLE_ROOT/nsis/workbuddy-switch_${VER}_x64-setup.exe"
           fi
           find "$BUNDLE_ROOT" -type f \
-            \( -name '*.dmg' -o -name '*.exe' -o -name '*.msi' -o -name '*.deb' \
+            \( -name '*.exe' -o -name '*.msi' -o -name '*.deb' \
             -o -name '*.AppImage' \) \
             -exec cp {} dist-bin/ \;
-          # mac：纯命令行打 dmg（CI 无 Finder，Tauri 自带的 bundle_dmg.sh 会失败）
-          if [ "${{ matrix.bundles }}" = "app" ]; then
-            sh scripts/make-dmg.sh "$VER" "${{ matrix.update_arch }}" "target/${{ matrix.target }}/release/bundle/macos/workbuddy-switch.app"
-            cp "workbuddy-switch_${VER}_${{ matrix.update_arch }}.dmg" dist-bin/
-          fi
 
       - name: Generate updater manifest
         if: matrix.update_arch != '' && vars.PUBLISH_APP != 'false' && inputs.allow_auto_update && inputs.release_mode != 'build-only'
@@ -288,7 +233,7 @@ jobs:
           ls -la "$BUNDLE_DIR" || true
           if [ "$UPDATE_OS" = "linux" ]; then
             # linux 有 deb / AppImage 两种安装形态：各自收集归档与签名，再生成两份 manifest。
-            # 本分支自行完成全部产物收集，不走下方 macOS/Windows 的公共尾部。
+            # 本分支自行完成全部产物收集，不走下方 Windows 的公共尾部。
             LINUX_ROOT="$(dirname "$BUNDLE_DIR")"
             APPIMAGE="$(find "$LINUX_ROOT/appimage" -maxdepth 1 -type f -name '*.AppImage' | sort)"
             DEB="$(find "$LINUX_ROOT/deb" -maxdepth 1 -type f -name '*.deb' | sort)"
@@ -414,7 +359,7 @@ jobs:
         env:
           # 缺平台是静默故障（Linux 曾因此 18 个版本收不到更新），
           # 全平台构建时合并后强制校验键齐全；仅构建单平台时跳过该校验。
-          REQUIRED_PLATFORMS: ${{ inputs.platform == 'all' && 'darwin-aarch64,darwin-x86_64,windows-x86_64-nsis,windows-x86_64,linux-x86_64,linux-x86_64-deb,linux-x86_64-appimage' || '' }}
+          REQUIRED_PLATFORMS: ${{ inputs.platform == 'all' && 'windows-x86_64-nsis,windows-x86_64,linux-x86_64,linux-x86_64-deb,linux-x86_64-appimage' || '' }}
         run: python3 scripts/merge-update-manifests.py artifacts
 
       - name: Upload to GitHub Release
