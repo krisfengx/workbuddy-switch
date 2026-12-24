@@ -943,7 +943,7 @@ mod tests {
     fn tray_icon_is_colored_on_transparent_background() {
         let icon = tray_icon();
         assert_eq!((icon.width(), icon.height()), (32, 32));
-        let px: Vec<&[u8]> = icon.rgba().chunks_exact(4).collect();
+        let px: Vec<&[u8; 4]> = icon.rgba().as_chunks::<4>().0.iter().collect();
         assert!(px.iter().any(|p| p[3] == 255), "应存在不透明像素");
         assert!(
             px.iter().any(|p| p[3] == 0),
