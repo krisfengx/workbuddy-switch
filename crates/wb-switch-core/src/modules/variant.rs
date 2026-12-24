@@ -544,11 +544,15 @@ mod tests {
         // 仅国内版迁移（写 `.migrated` 标记）：国内版切到新路径，国际版仍读旧路径。
         let cn_migrated = WbVariant::Cn.migrated_auth_file_path_at(&home);
         std::fs::create_dir_all(cn_migrated.parent().unwrap()).unwrap();
-        let marker = cn_migrated.with_file_name(format!("{}.migrated", WbVariant::Cn.auth_file_name()));
+        let marker =
+            cn_migrated.with_file_name(format!("{}.migrated", WbVariant::Cn.auth_file_name()));
         std::fs::write(&marker, r#"{"version":1,"result":"copied"}"#).unwrap();
 
         assert!(WbVariant::Cn.auth_file_migrated_at(&home, os));
-        assert_eq!(WbVariant::Cn.active_auth_file_path_at(&home, os), cn_migrated);
+        assert_eq!(
+            WbVariant::Cn.active_auth_file_path_at(&home, os),
+            cn_migrated
+        );
         assert!(!WbVariant::Ai.auth_file_migrated_at(&home, os));
         assert_eq!(
             WbVariant::Ai.active_auth_file_path_at(&home, os),
@@ -560,7 +564,10 @@ mod tests {
         assert!(!WbVariant::Cn.auth_file_migrated_at(&home, os));
         std::fs::write(&cn_migrated, "{}").unwrap();
         assert!(WbVariant::Cn.auth_file_migrated_at(&home, os));
-        assert_eq!(WbVariant::Cn.active_auth_file_path_at(&home, os), cn_migrated);
+        assert_eq!(
+            WbVariant::Cn.active_auth_file_path_at(&home, os),
+            cn_migrated
+        );
 
         let _ = std::fs::remove_dir_all(&home);
     }

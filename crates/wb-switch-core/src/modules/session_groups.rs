@@ -2635,7 +2635,12 @@ mod tests {
                 s,
                 SessionClient::Workbuddy,
                 None,
-                &["g-1".to_string(), "g-1".to_string(), "stale".to_string(), "g-ai".to_string()],
+                &[
+                    "g-1".to_string(),
+                    "g-1".to_string(),
+                    "stale".to_string(),
+                    "g-ai".to_string(),
+                ],
             )
         })
         .unwrap();

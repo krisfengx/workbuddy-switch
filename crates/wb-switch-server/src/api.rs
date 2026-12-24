@@ -170,7 +170,10 @@ pub fn router() -> Router {
             post(api_unlink_session_group_member),
         )
         .route("/api/session-groups/delete", post(api_delete_session_group))
-        .route("/api/session-groups/delete-batch", post(api_delete_session_groups))
+        .route(
+            "/api/session-groups/delete-batch",
+            post(api_delete_session_groups),
+        )
         .route(
             "/api/session-groups/copy-linked",
             post(api_copy_linked_sessions),

@@ -1784,18 +1784,23 @@ mod tests {
         assert!(summary.text.is_empty(), "summary 不缓存正文文本");
 
         // 命中缓存两次结果一致。
-        assert_eq!(read_content_summary(&path, sid), ContentState::Ready(summary.clone()));
+        assert_eq!(
+            read_content_summary(&path, sid),
+            ContentState::Ready(summary.clone())
+        );
 
         // 文件变化后必须失效，重算新摘要。
-        let second = format!(
-            "{first}{{\"type\":\"user\",\"sessionId\":\"{sid}\",\"text\":\"追加\"}}\n"
-        );
+        let second =
+            format!("{first}{{\"type\":\"user\",\"sessionId\":\"{sid}\",\"text\":\"追加\"}}\n");
         std::fs::write(&path, &second).unwrap();
         let updated = read_content_summary(&path, sid);
         let ContentState::Ready(updated) = &updated else {
             panic!("should be ready");
         };
-        assert_ne!(updated.normalized.total_digest, summary.normalized.total_digest);
+        assert_ne!(
+            updated.normalized.total_digest,
+            summary.normalized.total_digest
+        );
         assert_eq!(updated.normalized.record_count, 2);
     }
 

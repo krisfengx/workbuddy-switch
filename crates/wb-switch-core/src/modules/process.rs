@@ -1429,7 +1429,10 @@ mod tests {
 
         assert_eq!(
             windows_exe_names(WbVariant::Ai),
-            vec!["WorkBuddyAI.exe".to_string(), "WorkBuddyAI-app.exe".to_string()]
+            vec![
+                "WorkBuddyAI.exe".to_string(),
+                "WorkBuddyAI-app.exe".to_string()
+            ]
         );
         assert_eq!(
             windows_exe_names(WbVariant::Cn),
@@ -1452,7 +1455,10 @@ mod tests {
             WbVariant::Cn
         ));
 
-        assert!(is_workbuddy_image_name("WorkBuddyAI-app.exe", WbVariant::Ai));
+        assert!(is_workbuddy_image_name(
+            "WorkBuddyAI-app.exe",
+            WbVariant::Ai
+        ));
         assert!(is_workbuddy_image_name("WorkBuddyAI-app", WbVariant::Ai));
         assert!(is_workbuddy_exe_file_name(
             Path::new("WorkBuddyAI-app.exe"),
@@ -1460,10 +1466,7 @@ mod tests {
         ));
 
         // 跨档位不得串：国内版 -app 不得命中国际版，反之亦然。
-        assert!(!is_workbuddy_image_name(
-            "WorkBuddy-app.exe",
-            WbVariant::Ai
-        ));
+        assert!(!is_workbuddy_image_name("WorkBuddy-app.exe", WbVariant::Ai));
         assert!(!is_workbuddy_image_name(
             "WorkBuddyAI-app.exe",
             WbVariant::Cn
@@ -1473,7 +1476,10 @@ mod tests {
             "workbuddy-switch.exe",
             WbVariant::Cn
         ));
-        assert!(!is_workbuddy_image_name("MyWorkBuddy-app.exe", WbVariant::Cn));
+        assert!(!is_workbuddy_image_name(
+            "MyWorkBuddy-app.exe",
+            WbVariant::Cn
+        ));
     }
 
     #[test]

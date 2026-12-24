@@ -515,9 +515,8 @@ pub(crate) fn find_project_jsonl(paths: &SessionPaths, cid: &str) -> Option<Path
     }
     let found = find_project_jsonl_uncached(&projects, cid);
     if found.is_some() {
-        let cache = PROJECT_JSONL_CACHE.get_or_init(|| {
-            std::sync::Mutex::new(std::collections::HashMap::new())
-        });
+        let cache = PROJECT_JSONL_CACHE
+            .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
         if let Ok(mut guard) = cache.lock() {
             if guard.len() >= 1024 {
                 guard.clear();
@@ -799,7 +798,9 @@ fn active_spaces_for_user(
     }
     let cols = table_columns(conn, "spaces")?;
     let mut stmt = conn
-        .prepare("SELECT * FROM spaces WHERE user_id = ?1 AND (deleted_at = -1 OR deleted_at IS NULL)")
+        .prepare(
+            "SELECT * FROM spaces WHERE user_id = ?1 AND (deleted_at = -1 OR deleted_at IS NULL)",
+        )
         .map_err(|e| e.to_string())?;
     let rows = stmt
         .query([uid])
@@ -980,8 +981,7 @@ fn repair_session_space_ownership_at(paths: &SessionPaths) -> usize {
         let key = (source_space_id.clone(), uid.clone());
         if !resolved.contains_key(&key) {
             let target = (|| -> Option<String> {
-                let rows =
-                    read_table_rows_where(&conn, "spaces", "id", &source_space_id).ok()?;
+                let rows = read_table_rows_where(&conn, "spaces", "id", &source_space_id).ok()?;
                 let src_space = rows.first()?;
                 let folders =
                     read_table_rows_where(&conn, "space_folders", "space_id", &source_space_id)
