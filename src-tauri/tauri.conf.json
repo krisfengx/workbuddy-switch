@@ -48,7 +48,7 @@
   },
   "plugins": {
     "updater": {
-      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEYwNEU4RkQ5OEZCN0FGRApSV1Q5ZXZ1WS9lZ0VEd1VuVFpOYjU1OGJGd1NmMVhaWHJTSEdnNVRSSEcweUxWR05TN0h2WnloSwo=",
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDk1MTVBRTAyMEE5ODQyNDIKUldSQ1FwZ0tBcTRWbFFNdE5ObjBsbHhPV29adXptdTlOTkw4TjZBZGlUMTJnT2tyaW9PeHlGbkcK",
       "endpoints": [
         "https://github.com/krisfengx/workbuddy-switch/releases/latest/download/latest.json",
         "https://github.com/krisfengx/workbuddy-switch/releases/latest/download/latest-{{target}}-{{arch}}.json",
