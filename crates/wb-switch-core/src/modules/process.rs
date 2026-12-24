@@ -1318,14 +1318,19 @@ fn detached_spawn_launches_child_without_inheriting_console_group() {
     let _ = std::fs::remove_file(&marker);
 
     let exe = std::env::current_exe().unwrap();
+    // 只让子进程跑这一个探针测试（--exact），避免启动整个测试套件：
+    // CI 上完整套件耗时可达 80s+，若跑全套，本测试可能迟迟轮不到写 marker 而超时。
+    // explorer.exe 中转若丢失参数，仍有 WB_DETACHED_PROBE_MARKER 环境变量兜底。
+    let probe_name =
+        "modules::process::detached_spawn_launches_child_without_inheriting_console_group";
     // 用与 launch_workbuddy 完全相同的 detached 路径拉起子进程（子进程继承该环境变量）。
     std::env::set_var("WB_DETACHED_PROBE_MARKER", &marker);
-    let spawned = spawn_detached_windows(&exe, &[]);
+    let spawned = spawn_detached_windows(&exe, &["--exact", probe_name]);
     std::env::remove_var("WB_DETACHED_PROBE_MARKER");
     spawned.unwrap_or_else(|e| panic!("detached spawn failed: {e}"));
 
     let mut result = String::new();
-    for _ in 0..30 {
+    for _ in 0..50 {
         if let Ok(text) = std::fs::read_to_string(&marker) {
             result = text;
             break;

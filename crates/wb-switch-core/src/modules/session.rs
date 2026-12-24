@@ -494,9 +494,11 @@ fn list_sessions_for_user_at(paths: &SessionPaths, uid: &str) -> Value {
 /// `find_project_jsonl` 的路径索引缓存：会话正文按 cid 落盘后文件名不变，
 /// 命中时只需一次 `is_file()` 校验；避免列表/预览反复遍历 `projects/` 下的所有工作区目录。
 /// 缓存未命中（含 None）仍走完整扫描，保证新写入/删除的正文能被及时发现。
-static PROJECT_JSONL_CACHE: std::sync::OnceLock<
+type ProjectJsonlCache = std::sync::OnceLock<
     std::sync::Mutex<std::collections::HashMap<(PathBuf, String), Option<PathBuf>>>,
-> = std::sync::OnceLock::new();
+>;
+#[allow(clippy::type_complexity)]
+static PROJECT_JSONL_CACHE: ProjectJsonlCache = std::sync::OnceLock::new();
 
 /// 在 `{档位数据根}/projects/{workspace}/{cid}.jsonl` 定位会话正文。
 pub(crate) fn find_project_jsonl(paths: &SessionPaths, cid: &str) -> Option<PathBuf> {
