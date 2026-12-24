@@ -67,7 +67,7 @@ impl Totals {
 
     fn value(&self) -> Value {
         let cache_hit_rate =
-            (self.usage.input > 0).then(|| self.usage.read as f64 / self.usage.input as f64);
+            (self.usage.input > 0).then_some(self.usage.read as f64 / self.usage.input as f64);
         // `input` already includes cache reads; expose the same headline total
         // used by the dashboard without double-counting the cached portion.
         let total = usage_total(self.usage);

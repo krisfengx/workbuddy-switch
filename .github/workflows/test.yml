@@ -105,35 +105,28 @@ jobs:
       - name: Type-check and build frontend
         run: npm run build
 
-      # tauri-build 还要求 externalBin 存在。这里只放占位文件让编译检查通过；
-      # 真实 runtime 由 build.yml（发版）与 scripts/prepare-agent-companion.mjs 产出。
-      # 同时清理 target 下可能残留的同名目录（copy_binaries 期望目标是文件，
-      # 若缓存中恰好有 agent-studio-runtime 目录会导致 remove_file 报 Is a directory）。
-      - name: Stub companion runtime binary
-        run: |
-          mkdir -p src-tauri/binaries
-          touch "src-tauri/binaries/agent-studio-runtime-$(rustc -vV | sed -n "s/^host: //p")"
-          rm -rf target/debug/agent-studio-runtime
-
+      # lint 只做类型/格式/clippy/测试检查，不需要 tauri 的 sidecar 二进制。
+      # 用 TAURI_CONFIG 清空 bundle.externalBin，让 tauri-build 跳过 copy_binaries：
+      # 否则它要与 cargo 并行编译的同名 agent-studio-runtime 产物争抢
+      # target/debug/agent-studio-runtime，偶发 Is a directory 而误报失败。
+      # 真实 sidecar 由 build.yml（发版）与 scripts/prepare-agent-companion.mjs 产出。
       - name: Check formatting
         run: cargo fmt --check -p wb-switch-core -p wb-switch-server -p wb-switch-rust
 
       - name: Clippy
-        run: |
-          # tauri-build copy_binaries 会把 sidecar 复制到 target/debug/agent-studio-runtime，
-          # 若缓存中该路径是目录则 remove_file 报 Is a directory；紧邻 clippy 前清理。
-          echo "agent-studio-runtime paths before clippy:"
-          find target -maxdepth 3 -name 'agent-studio-runtime*' -printf '%y %p\n' 2>/dev/null || true
-          rm -rf target/debug/agent-studio-runtime
-          cargo clippy -p wb-switch-core -p wb-switch-server -p wb-switch-rust --all-targets --no-deps -- -D warnings
+        env:
+          TAURI_CONFIG: '{"bundle":{"externalBin":[]}}'
+        run: cargo clippy -p wb-switch-core -p wb-switch-server -p wb-switch-rust --all-targets --no-deps -- -D warnings
 
       # server 的 8 个测试此前从不运行（rust-tests 只覆盖 core）。
       - name: Server tests
         run: cargo test -p wb-switch-server
 
       # src-tauri 的 40 个测试此前从不运行（rust-tests 只覆盖 core）。
-      # 前置 dist 与 stub companion binary 已由上方步骤就位。
+      # 同样清空 externalBin，避免 tauri-build 的 sidecar 复制与 cargo 产物竞态。
       - name: Desktop app tests
+        env:
+          TAURI_CONFIG: '{"bundle":{"externalBin":[]}}'
         run: cargo test -p wb-switch-rust
 
   # 前端行为测试：纯逻辑单测（node 环境），不依赖 Rust 工具链。
