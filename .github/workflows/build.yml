@@ -10,15 +10,10 @@ on:
         type: string
         required: true
       platform:
-        description: "Which platform to build."
-        type: choice
+        description: "Platforms to build: all, or one/comma-separated of win-x64, linux-x64, mac-arm64, mac-x64 (e.g. win-x64 or win-x64,linux-x64)."
+        type: string
         default: all
-        options:
-          - all
-          - win-x64
-          - mac-arm64
-          - mac-x64
-          - linux-x64
+        required: true
       release_mode:
         description: "build-only = artifacts only (no tag/Release); prerelease / stable = tag v<version> + GitHub Release."
         type: choice
@@ -52,6 +47,20 @@ jobs:
       matrix: ${{ steps.set.outputs.matrix }}
       version: ${{ steps.set.outputs.version }}
     steps:
+      # 提前拦截：勾选发 npm 但没配 NPM_TOKEN 时，不要在编译完桌面 App 后才失败。
+      - name: Check npm token
+        if: inputs.release_mode != 'build-only' && inputs.publish_npm
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+        shell: bash
+        run: |
+          if [ -z "$NPM_TOKEN" ]; then
+            echo "error: 已勾选 publish_npm，但仓库未配置 Secret NPM_TOKEN。" >&2
+            echo "请到 GitHub 仓库 Settings → Secrets and variables → Actions 添加 NPM_TOKEN，" >&2
+            echo "或取消勾选 publish_npm（仅发布桌面安装包）后重新运行。" >&2
+            exit 1
+          fi
+
       - id: set
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -112,12 +121,15 @@ jobs:
           ]
           event = os.environ.get("EVENT_NAME", "")
           platform = (os.environ.get("PLATFORM") or "all").strip()
-          if event != "workflow_dispatch" or platform in ("", "all"):
+          if event != "workflow_dispatch" or platform.lower() in ("", "all"):
               selected = all_platforms
           else:
-              selected = [p for p in all_platforms if p["name"] == platform]
-              if not selected:
-                  raise SystemExit(f"unknown platform: {platform}")
+              names = [n.strip() for n in platform.split(",") if n.strip()]
+              valid = {p["name"] for p in all_platforms}
+              bad = [n for n in names if n not in valid]
+              if bad or not names:
+                  raise SystemExit(f"unknown platform(s): {platform!r}; valid: all, {', '.join(sorted(valid))}")
+              selected = [p for p in all_platforms if p["name"] in names]
           ver = (os.environ.get("INPUT_VERSION") or "").strip()
           if ver.startswith("v"):
               ver = ver[1:]
@@ -209,26 +221,6 @@ jobs:
         run: |
           cargo build -p wb-switch-server --release --target ${{ matrix.target }}
           mkdir -p dist-bin
-
-      # 打包本平台包并发布到 npm（CLI 二进制走 npm registry，Release 只留桌面 App）
-      # 仅 release_mode 非 build-only 且勾选 publish_npm 时发布；
-      # 仓库变量 PUBLISH_NPM=false 时整段跳过（registry 维护/故障期间仍可发桌面 App）。
-      - name: Publish platform package
-        if: inputs.release_mode != 'build-only' && inputs.publish_npm && vars.PUBLISH_NPM != 'false'
-        shell: bash
-        env:
-          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
-          VER: ${{ needs.select-matrix.outputs.version }}
-        run: |
-          PKG_DIR="npm/platform/workbuddy-switch-${{ matrix.platform_tag }}"
-          perl -pi -e "s/\"version\": \"[0-9.]+\"/\"version\": \"$VER\"/" "$PKG_DIR/package.json"
-          mkdir -p "$PKG_DIR/bin"
-          SRC="target/${{ matrix.target }}/release/wb-switch"
-          [ -f "$SRC.exe" ] && SRC="$SRC.exe"
-          cp "$SRC" "$PKG_DIR/bin/${{ matrix.cli_bin }}"
-          cd "$PKG_DIR"
-          printf '//registry.npmjs.org/:_authToken=%s\n' "$NPM_TOKEN" > .npmrc
-          npm publish --access public --registry=https://registry.npmjs.org
 
       # 桌面 App（mac app / nsis exe / deb + AppImage）
       # 仓库变量 PUBLISH_APP=false 时整段跳过：纯 npm/CLI 改动可只发 npm 不发桌面 App。
@@ -360,6 +352,26 @@ jobs:
           name: ${{ matrix.name }}
           path: dist-bin/
           if-no-files-found: error
+
+      # 打包本平台包并发布到 npm（CLI 二进制走 npm registry，Release 只留桌面 App）
+      # 仅 release_mode 非 build-only 且勾选 publish_npm 时发布；
+      # 仓库变量 PUBLISH_NPM=false 时整段跳过（registry 维护/故障期间仍可发桌面 App）。
+      - name: Publish platform package
+        if: inputs.release_mode != 'build-only' && inputs.publish_npm && vars.PUBLISH_NPM != 'false'
+        shell: bash
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+          VER: ${{ needs.select-matrix.outputs.version }}
+        run: |
+          PKG_DIR="npm/platform/workbuddy-switch-${{ matrix.platform_tag }}"
+          perl -pi -e "s/\"version\": \"[0-9.]+\"/\"version\": \"$VER\"/" "$PKG_DIR/package.json"
+          mkdir -p "$PKG_DIR/bin"
+          SRC="target/${{ matrix.target }}/release/wb-switch"
+          [ -f "$SRC.exe" ] && SRC="$SRC.exe"
+          cp "$SRC" "$PKG_DIR/bin/${{ matrix.cli_bin }}"
+          cd "$PKG_DIR"
+          printf '//registry.npmjs.org/:_authToken=%s\n' "$NPM_TOKEN" > .npmrc
+          npm publish --access public --registry=https://registry.npmjs.org
 
   # 所有平台包发布成功后，发布主包（optionalDependencies 引用平台包）
   publish-main:
