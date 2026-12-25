@@ -1,0 +1,64 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="cat" gradientUnits="userSpaceOnUse" x1="0" y1="24" x2="0" y2="512">
+      <stop offset="0" stop-color="#59CDA2"/>
+      <stop offset="1" stop-color="#3DBC89"/>
+    </linearGradient>
+  </defs>
+  <g>
+
+    <!-- 尾巴：粗圆角「3」形卷尾 -->
+    <g fill="none" stroke="url(#cat)" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M 176 350 C 128 342 84 340 66 354 C 46 370 46 396 66 408 C 92 424 140 420 176 418" stroke-width="54"/>
+      <path d="M 180 456 C 130 448 84 456 58 480" stroke-width="56"/>
+    </g>
+
+    <!-- 猫身 + 双耳 -->
+    <path fill="url(#cat)" d="
+      M 138 520
+      C 122 470 110 380 109 322
+      C 98 306 92 286 90 262
+      C 86 242 86 220 89 200
+      C 92 180 90 162 87 144
+      C 84 124 84 104 88 88
+      C 92 74 104 64 120 62
+      C 140 58 164 66 182 82
+      C 190 88 196 94 200 100
+      C 222 92 246 88 270 88
+      C 292 88 310 92 326 98
+      C 334 80 342 58 354 44
+      C 368 28 392 22 408 28
+      C 422 34 430 52 434 74
+      C 438 94 440 112 444 128
+      C 448 142 456 154 462 168
+      C 470 186 476 206 479 228
+      C 482 250 481 270 474 290
+      C 468 306 460 318 454 326
+      C 458 340 462 352 466 366
+      C 472 384 476 404 478 424
+      C 479 444 477 462 472 478
+      C 466 494 456 508 446 520
+      Z"/>
+
+    <!-- 蓝色像素耳饰（阶梯状） -->
+    <g fill="#456AD6">
+      <path d="M 371 44 C 371 30 382 22 396 22 C 410 22 420 30 424 42 L 424 66 L 371 66 Z"/>
+      <rect x="395" y="66" width="31" height="30"/>
+      <rect x="395" y="96" width="47" height="24"/>
+      <rect x="419" y="120" width="23" height="18"/>
+      <rect x="442" y="136" width="14" height="14"/>
+    </g>
+
+    <!-- 眼睛 -->
+    <ellipse cx="226" cy="222" rx="19" ry="20" fill="#456AD6"/>
+    <ellipse cx="359" cy="218" rx="19" ry="21" fill="#456AD6"/>
+
+    <!-- 微笑 -->
+    <path d="M 279 238 C 282 248 291 251 297 244 C 303 251 312 248 315 238"
+          fill="none" stroke="#456AD6" stroke-width="9" stroke-linecap="round" stroke-linejoin="round"/>
+
+    <!-- 右颊像素块 -->
+    <rect x="390" y="238" width="26" height="26" fill="#456AD6"/>
+    <rect x="374" y="260" width="16" height="18" fill="#456AD6"/>
+  </g>
+</svg>

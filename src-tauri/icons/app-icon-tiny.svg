@@ -1,0 +1,62 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <!-- 极小尺寸（16/20/24）专用：去掉颊部像素块与微笑，只保留眼睛与蓝色耳饰：轮廓与五官加粗、尾巴间隙拉大，保证任务栏像素下依然清晰可辨。 -->
+  <defs>
+    <linearGradient id="cat" gradientUnits="userSpaceOnUse" x1="0" y1="24" x2="0" y2="512">
+      <stop offset="0" stop-color="#59CDA2"/>
+      <stop offset="1" stop-color="#3DBC89"/>
+    </linearGradient>
+    <clipPath id="squircle">
+      <rect width="512" height="512" rx="116" ry="116"/>
+    </clipPath>
+  </defs>
+  <g clip-path="url(#squircle)">
+    <rect width="512" height="512" fill="#FEF2E5"/>
+
+    <!-- 尾巴：粗圆角卷尾，间隙比大图更宽 -->
+    <g fill="none" stroke="url(#cat)" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M 180 340 C 124 330 76 332 60 352 C 42 374 46 402 68 414 C 98 430 142 424 180 420" stroke-width="46"/>
+      <path d="M 184 462 C 132 452 86 462 60 490" stroke-width="48"/>
+    </g>
+
+    <!-- 猫身 + 双耳 -->
+    <path fill="url(#cat)" d="
+      M 138 520
+      C 122 470 110 380 109 322
+      C 98 306 92 286 90 262
+      C 86 242 86 220 89 200
+      C 92 180 90 162 87 144
+      C 84 124 84 104 88 88
+      C 92 74 104 64 120 62
+      C 140 58 164 66 182 82
+      C 190 88 196 94 200 100
+      C 222 92 246 88 270 88
+      C 292 88 310 92 326 98
+      C 334 80 342 58 354 44
+      C 368 28 392 22 408 28
+      C 422 34 430 52 434 74
+      C 438 94 440 112 444 128
+      C 448 142 456 154 462 168
+      C 470 186 476 206 479 228
+      C 482 250 481 270 474 290
+      C 468 306 460 318 454 326
+      C 458 340 462 352 466 366
+      C 472 384 476 404 478 424
+      C 479 444 477 462 472 478
+      C 466 494 456 508 446 520
+      Z"/>
+
+    <!-- 蓝色像素耳饰（加粗阶梯） -->
+    <g fill="#456AD6">
+      <path d="M 366 46 C 366 30 378 20 394 20 C 410 20 422 30 426 44 L 426 72 L 366 72 Z"/>
+      <rect x="392" y="72" width="38" height="30"/>
+      <rect x="392" y="102" width="54" height="26"/>
+      <rect x="418" y="128" width="28" height="20"/>
+      <rect x="442" y="144" width="18" height="16"/>
+    </g>
+
+    <!-- 加粗眼睛 -->
+    <ellipse cx="224" cy="222" rx="28" ry="29" fill="#456AD6"/>
+    <ellipse cx="360" cy="214" rx="28" ry="30" fill="#456AD6"/>
+
+  </g>
+</svg>
