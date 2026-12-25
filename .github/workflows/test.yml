@@ -29,9 +29,16 @@ jobs:
       - name: Format check
         run: cargo fmt --check -p wb-switch-core -p wb-switch-server -p wb-switch-rust
 
-      - name: Clippy
+      # rust-embed 要求 #[folder] 目录存在；debug 构建下运行时从 dist/ 读取资源。
+      # 本 job 不构建前端产物，放一个占位 index.html 让 SPA 回退测试能真实覆盖
+      # Content-Type 逻辑（否则干净检出里 dist 为空，/ 只能返回 404）。
+      - name: Prepare dist placeholder
         run: |
           mkdir -p dist
+          printf '<!doctype html><html><body></body></html>\n' > dist/index.html
+
+      - name: Clippy
+        run: |
           cargo clippy -p wb-switch-core -p wb-switch-server --all-targets --no-deps -- -D warnings
 
       - name: Tests

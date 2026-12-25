@@ -3,6 +3,7 @@
 //! 路由设计对应 Python 版 server.py 与桌面端 commands.rs。仅绑定 127.0.0.1，
 //! token 不出本机。
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Mutex;
 #[cfg(target_os = "windows")]
@@ -1677,16 +1678,22 @@ fn content_type(path: &str) -> &'static str {
 }
 
 async fn static_handler(uri: Uri) -> Response {
-    let mut path = uri.path().trim_start_matches('/').to_string();
+    serve_static(uri.path(), |name| Assets::get(name).map(|file| file.data))
+}
+
+/// 静态资源响应逻辑（与嵌入资源解耦，便于单测在无前端产物的干净检出下也能覆盖）。
+///
+/// 前端路由回退到 `index.html`；Content-Type 必须按**实际命中的文件**给：按请求路径算
+/// 会把 `/sessions` 这类前端路由标成 application/octet-stream，浏览器直接当下载。
+fn serve_static(request_path: &str, get: impl Fn(&str) -> Option<Cow<'static, [u8]>>) -> Response {
+    let mut path = request_path.trim_start_matches('/').to_string();
     if path.is_empty() || path == "index.html" {
         path = "index.html".to_string();
     }
-    // 前端路由回退到 index.html。Content-Type 必须按**实际命中的文件**给：按请求路径算
-    // 会把 `/sessions` 这类前端路由标成 application/octet-stream，浏览器直接当下载。
-    let (data, served) = match Assets::get(&path) {
-        Some(f) => (f, path),
-        None => match Assets::get("index.html") {
-            Some(f) => (f, "index.html".to_string()),
+    let (data, served) = match get(&path) {
+        Some(data) => (data, path),
+        None => match get("index.html") {
+            Some(data) => (data, "index.html".to_string()),
             None => {
                 return Response::builder()
                     .status(StatusCode::NOT_FOUND)
@@ -1698,7 +1705,7 @@ async fn static_handler(uri: Uri) -> Response {
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, content_type(&served))
-        .body(Body::from(data.data.into_owned()))
+        .body(Body::from(data.into_owned()))
         .unwrap()
 }
 
@@ -1735,17 +1742,64 @@ async fn api_clear_notifications() -> Response {
 
 #[cfg(test)]
 mod tests {
-    use super::{body_variant, checkin_status_item, query_variant, static_handler};
+    use super::{
+        body_variant, checkin_status_item, query_variant, serve_static, static_handler, Assets,
+    };
     use axum::http::{header, StatusCode, Uri};
     use serde_json::json;
+    use std::borrow::Cow;
     use wb_switch_core::modules::variant::WbVariant;
 
     /// SPA 回退必须按**命中的文件**给 Content-Type：`/sessions` 这类前端路由曾按请求路径
     /// 被标成 application/octet-stream，浏览器直接当文件下载、页面打不开（真机验收发现）。
+    /// 这里用内存假资源覆盖逻辑，不依赖 `dist/` 是否已构建（CI 的 rust job 不构建前端）。
+    #[test]
+    fn spa_fallback_uses_served_file_content_type() {
+        let lookup = |name: &str| -> Option<Cow<'static, [u8]>> {
+            match name {
+                "index.html" => Some(Cow::Borrowed(b"<!doctype html>".as_slice())),
+                "assets/app.js" => Some(Cow::Borrowed(b"console.log(1)".as_slice())),
+                _ => None,
+            }
+        };
+        for path in ["/", "/sessions", "/accounts", "/index.html"] {
+            let resp = serve_static(path, lookup);
+            assert_eq!(resp.status(), StatusCode::OK, "{path}");
+            let content_type = resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default();
+            assert!(
+                content_type.starts_with("text/html"),
+                "{path} 的 Content-Type 应为 text/html，实际 {content_type}"
+            );
+        }
+        // 真实存在的静态资源按自身扩展名给类型，不因 SPA 回退被当成 HTML。
+        let resp = serve_static("/assets/app.js", lookup);
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("text/javascript")
+        );
+        // 没有任何前端产物时明确返回 404，而不是 200 空页面或 panic。
+        let resp = serve_static("/", |_| None);
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    /// 对真实嵌入资源再走一遍 `static_handler`：有前端产物（本地 `dist/` 或 CI 占位
+    /// `index.html`）时断言 SPA 回退的 Content-Type；干净检出未构建前端时断言明确 404。
     #[tokio::test]
     async fn spa_fallback_serves_html_content_type() {
+        let built = Assets::get("index.html").is_some();
         for path in ["/", "/sessions", "/accounts"] {
             let resp = static_handler(Uri::from_static(path)).await;
+            if !built {
+                assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{path}");
+                continue;
+            }
             assert_eq!(resp.status(), StatusCode::OK, "{path}");
             let content_type = resp
                 .headers()
