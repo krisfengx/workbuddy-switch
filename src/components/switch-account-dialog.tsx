@@ -97,6 +97,7 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
   /** 关联会话区块上报的状态：tab 徽标与常驻提示用。 */
   const [linksMeta, setLinksMeta] = useState<SessionLinksMeta | null>(null);
   const [hotSwitch, setHotSwitch] = useState(true);
+  const [spaceFolders, setSpaceFolders] = useState<string[]>([]);
 
   const variant = accountVariant(account);
   const accountId = account?.id;
@@ -131,6 +132,7 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
     setPermCheck(null);
     setError("");
     setSessions([]);
+    setSpaceFolders([]);
     setCurrentUid(null);
     setSyncSelections([]);
     setSyncGroups([]);
@@ -141,6 +143,7 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
       .then((res) => {
         if (cancelled) return;
         setSessions(res.sessions);
+        setSpaceFolders(res.spaceFolders ?? []);
         setCurrentUid(res.current);
       })
       .catch((e) => {
@@ -450,6 +453,7 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
       ) : (
         <SessionTreeList
           sessions={copyableSessions}
+          spaceFolders={spaceFolders}
           selected={selected}
           expanded={expanded}
           onToggleSession={toggleSession}

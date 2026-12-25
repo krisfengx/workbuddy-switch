@@ -560,6 +560,8 @@ export function switchProgress(): Promise<{ running: boolean; progress: string |
 export function listSessions(variant?: WbVariant): Promise<{
   sessions: Session[];
   current: string | null;
+  /** 该用户已注册的活跃空间目录（含暂无任务的空间），用于补全空分组头。 */
+  spaceFolders?: string[];
 }> {
   return call("list_sessions", variantArgs(variant));
 }

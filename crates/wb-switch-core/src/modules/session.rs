@@ -337,6 +337,62 @@ pub fn current_user_uid(variant: WbVariant) -> Option<String> {
     current_user_uid_at(&variant.active_auth_file_path())
 }
 
+/// 读取该用户已注册的活跃空间目录路径（`spaces` + `space_folders`，`deleted_at` 为 NULL 或 -1）。
+///
+/// 官方侧栏「空间」分组列表来自这张表而不是当前会话行：某空间只有预热占位或已删会话时，
+/// 侧栏仍保留分组头并显示「暂无任务」。Switch 返回给前端用于补全空分组（只读，不写库）。
+pub fn list_space_folders_for_user(variant: WbVariant, uid: &str) -> Vec<String> {
+    list_space_folders_for_user_at(&SessionPaths::for_variant(variant), uid)
+}
+
+fn list_space_folders_for_user_at(paths: &SessionPaths, uid: &str) -> Vec<String> {
+    let db = paths.workbuddy_db();
+    if !db.is_file() {
+        return Vec::new();
+    }
+    let Some(conn) = open_db(&db, true) else {
+        return Vec::new();
+    };
+    if !table_exists(&conn, "spaces") || !table_exists(&conn, "space_folders") {
+        return Vec::new();
+    }
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT sf.path, sf.space_id FROM space_folders sf JOIN spaces s ON s.id = sf.space_id \
+         WHERE s.user_id = ?1 AND (s.deleted_at IS NULL OR s.deleted_at = -1) \
+         ORDER BY COALESCE(s.pinned, 0) DESC, COALESCE(s.sort_order, 999999) ASC, COALESCE(sf.sort_order, 0) ASC",
+    ) else {
+        return Vec::new();
+    };
+    let rows = stmt.query_map([uid], |row| {
+        Ok((
+            row.get::<_, Option<String>>(0)?,
+            row.get::<_, Option<String>>(1)?,
+        ))
+    });
+    let mut out: Vec<String> = Vec::new();
+    let mut seen_ids = std::collections::HashSet::new();
+    let mut seen_paths = std::collections::HashSet::new();
+    if let Ok(iter) = rows {
+        for r in iter.flatten() {
+            let Some(raw_path) = r.0 else { continue };
+            let space_id = r.1.unwrap_or_default();
+            if !space_id.is_empty() && !seen_ids.insert(space_id) {
+                continue;
+            }
+            let norm = raw_path
+                .trim()
+                .replace('\\', "/")
+                .trim_end_matches('/')
+                .to_string();
+            if norm.is_empty() || is_claw_workspace(&norm) || !seen_paths.insert(norm.clone()) {
+                continue;
+            }
+            out.push(norm);
+        }
+    }
+    out
+}
+
 /// 从指定登录态文件读取 uid（单测注入临时文件用）。
 pub fn current_user_uid_at(auth_file: &Path) -> Option<String> {
     let auth = auth_file::read_auth_file_at(auth_file)?;
@@ -10732,6 +10788,42 @@ mod tests {
             let arr = list.as_array().unwrap();
             assert_eq!(arr.len(), 1, "预热空壳必须被过滤，只保留真实会话: {arr:?}");
             assert_eq!(arr[0]["id"], "normal-1");
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        #[test]
+        fn space_folders_lists_active_spaces_including_empty_ones() {
+            let root = std::env::temp_dir().join(format!(
+                "wb_switch_space_folders_{}",
+                uuid::Uuid::new_v4().simple()
+            ));
+            std::fs::create_dir_all(root.join("data")).unwrap();
+            std::fs::create_dir_all(root.join("store")).unwrap();
+            let paths = SessionPaths {
+                store_root: root.join("store"),
+                data_root: root.join("data"),
+                link_namespace: LinkNamespace::WorkBuddy,
+                auth_file: root.join("data/auth.info"),
+            };
+            let conn = Connection::open(paths.workbuddy_db()).unwrap();
+            conn.execute_batch(
+            r#"CREATE TABLE spaces (id TEXT, user_id TEXT, deleted_at INTEGER, status TEXT, pinned INTEGER, sort_order INTEGER);
+             CREATE TABLE space_folders (space_id TEXT, path TEXT, sort_order INTEGER);
+             INSERT INTO spaces VALUES ('s1','u1',-1,'active',0,1),('s2','u1',-1,'active',0,2),('s3','u1',1700000000000,'active',0,3),('s4','u2',-1,'active',0,1);
+             INSERT INTO space_folders VALUES ('s1','E:\ws\Craft-Anything',0),('s2','E:\ws\SoundFlow',0),('s3','E:\ws\DeletedSpace',0),('s4','E:\ws\OtherUser',0);"#,
+        )
+        .unwrap();
+            drop(conn);
+
+            let folders = list_space_folders_for_user_at(&paths, "u1");
+            assert_eq!(
+                folders,
+                vec![
+                    "E:/ws/Craft-Anything".to_string(),
+                    "E:/ws/SoundFlow".to_string(),
+                ],
+                "deleted_at=-1 的活跃空间都应保留（即便暂无任务），正时间戳已删除和他人空间不列"
+            );
             let _ = std::fs::remove_dir_all(&root);
         }
     }

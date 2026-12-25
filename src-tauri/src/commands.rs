@@ -615,9 +615,10 @@ pub fn list_sessions(variant: Option<String>) -> Value {
     match session::current_user_uid(variant) {
         Some(uid) => json!({
             "sessions": session::list_sessions_for_user(variant, &uid),
+            "spaceFolders": session::list_space_folders_for_user(variant, &uid),
             "current": uid,
         }),
-        None => json!({"sessions": [], "current": Value::Null}),
+        None => json!({"sessions": [], "spaceFolders": [], "current": Value::Null}),
     }
 }
 

@@ -890,10 +890,13 @@ async fn api_sessions(RawQuery(query): RawQuery) -> Response {
     match session::current_user_uid(variant) {
         Some(uid) => json_ok(json!({
             "sessions": session::list_sessions_for_user(variant, &uid),
+            "spaceFolders": session::list_space_folders_for_user(variant, &uid),
             "current": uid,
             "variant": variant.as_str(),
         })),
-        None => json_ok(json!({ "sessions": [], "current": null, "variant": variant.as_str() })),
+        None => json_ok(
+            json!({ "sessions": [], "spaceFolders": [], "current": null, "variant": variant.as_str() }),
+        ),
     }
 }
 

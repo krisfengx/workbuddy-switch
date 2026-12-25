@@ -146,6 +146,7 @@ export function buildSessionTree(sessions: Session[]): KindGroup[] {
  */
 export function SessionTreeList({
   sessions,
+  spaceFolders,
   selected,
   expanded,
   onToggleSession,
@@ -155,6 +156,8 @@ export function SessionTreeList({
   className,
 }: {
   sessions: Session[];
+  /** 已注册空间目录：用于补全「暂无任务」的空分组（切号弹窗传，会话管理页不传即不变）。 */
+  spaceFolders?: string[];
   selected: Set<string>;
   /** 展开的节点：任务 / 空间 / 文件夹 key。 */
   expanded: Set<string>;
@@ -164,9 +167,28 @@ export function SessionTreeList({
   renderTrailing?: (session: Session) => ReactNode;
   className?: string;
 }) {
+  const tree = buildSessionTree(sessions);
+  if (spaceFolders && spaceFolders.length > 0) {
+    const norm = (s: string) => s.trim().replace(/\\/g, "/").replace(/\/+$/, "");
+    const spaceKind = tree.find((g) => g.key === "space");
+    const folders: FolderGroup[] = spaceKind?.folders ? [...spaceKind.folders] : [];
+    const present = new Set(folders.map((f) => norm(f.key)));
+    for (const raw of spaceFolders) {
+      const key = norm(raw);
+      if (!key || present.has(key)) continue;
+      present.add(key);
+      folders.push({ key, label: sessionFolderLabel(key), sessions: [] });
+    }
+    if (spaceKind) {
+      spaceKind.folders = folders;
+      spaceKind.count = folders.length;
+    } else if (folders.length > 0) {
+      tree.push({ key: "space", label: "空间", count: folders.length, sessions: [], folders });
+    }
+  }
   return (
     <div className={className}>
-      {buildSessionTree(sessions).map((kind) => {
+      {tree.map((kind) => {
         const kindOpen = expanded.has(kind.key);
         const kindSel = selectionState(kind.sessions, selected);
         return (
@@ -212,6 +234,19 @@ export function SessionTreeList({
               kind.folders?.map((folder) => {
                 const folderOpen = expanded.has(folder.key);
                 const folderSel = selectionState(folder.sessions, selected);
+                if (folder.sessions.length === 0) {
+                  // 已注册但当前没有可复制任务的空间：保留分组头并显示「暂无任务」，不提供勾选框。
+                  return (
+                    <div key={folder.key}>
+                      <div className="flex items-center gap-1.5 px-1.5 py-0.5 pl-7 text-muted-foreground">
+                        <span className="size-3.5 shrink-0" aria-hidden="true" />
+                        <Folder className="size-3.5 shrink-0" />
+                        <span className="min-w-0 flex-1 truncate text-sm text-foreground/80">{folder.label}</span>
+                      </div>
+                      <div className="pl-14 pb-1 text-xs text-muted-foreground/80">暂无任务</div>
+                    </div>
+                  );
+                }
                 return (
                   <div key={folder.key}>
                     <div className="flex items-center gap-1.5 px-1.5 py-0.5 pl-7">
