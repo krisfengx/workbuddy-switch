@@ -397,7 +397,9 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
               ? "未选择同步会话"
               : null;
   const needsPermission = error.includes("无权限");
-  const sessionsEmpty = !loadingSessions && sessions.length === 0;
+  // 复制会话只列出磁盘上有 .jsonl 正文（hasHistory）的会话；无正文的预热空壳/草稿没有可复制内容。
+  const copyableSessions = sessions.filter((s) => s.hasHistory);
+  const sessionsEmpty = !loadingSessions && copyableSessions.length === 0;
   const copyHint = loadingSessions
     ? "正在加载会话…"
     : error && sessionsEmpty
@@ -439,15 +441,15 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
         >
           <Loader2 className="animate-spin" /> 加载会话…
         </div>
-      ) : sessions.length === 0 ? (
+      ) : copyableSessions.length === 0 ? (
         <p
           className={`flex items-center justify-center px-3 text-center text-sm text-muted-foreground ${LIST_MIN_H}`}
         >
-          {currentUid ? "当前账号暂无会话" : "未检测到当前登录账号，无法列出会话"}
+          {currentUid ? "当前账号暂无可复制内容的会话" : "未检测到当前登录账号，无法列出会话"}
         </p>
       ) : (
         <SessionTreeList
-          sessions={sessions}
+          sessions={copyableSessions}
           selected={selected}
           expanded={expanded}
           onToggleSession={toggleSession}

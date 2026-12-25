@@ -489,11 +489,35 @@ fn list_sessions_for_user_at(paths: &SessionPaths, uid: &str) -> Value {
         ))
     });
 
+    // 官方首页预热（prewarm）机制会预先在 sessions 表插入带 `conversationTags.wbHomeTaskPrewarm`
+    // 标记的占位行（无标题、从未发消息、无 .jsonl 正文），官方侧栏自己按该 tag 隐藏（hidden）。
+    // Switch 同样过滤掉，避免把不可复制的空壳显示成「（无标题）」。
+    let prewarm_ids: std::collections::HashSet<String> = if column_exists(
+        &conn,
+        "sessions",
+        "session_settings",
+    ) {
+        conn.prepare(
+            "SELECT id FROM sessions WHERE user_id = ?1 AND session_settings LIKE '%wbHomeTaskPrewarm%'",
+        )
+        .ok()
+        .and_then(|mut stmt| {
+            let mapped = stmt.query_map([uid], |row| row.get::<_, String>(0)).ok()?;
+            Some(mapped.flatten().collect())
+        })
+        .unwrap_or_default()
+    } else {
+        std::collections::HashSet::new()
+    };
+
     let mut sessions: Vec<Value> = Vec::new();
     if let Ok(iter) = rows {
         for r in iter.flatten() {
             let (cid, cwd, title, custom_title, updated_at, is_playground) = r;
             let cid = cid.unwrap_or_default();
+            if prewarm_ids.contains(&cid) {
+                continue;
+            }
             let cwd = cwd.unwrap_or_default();
             if is_claw_workspace(&cwd) {
                 continue;
@@ -10669,6 +10693,46 @@ mod tests {
                 "主路径存在时优先主路径"
             );
             let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[cfg(test)]
+    mod prewarm_filter_tests {
+        use super::*;
+
+        #[test]
+        fn list_sessions_excludes_warmup_prewarm_shells() {
+            let root = std::env::temp_dir().join(format!(
+                "wb_switch_prewarm_filter_{}",
+                uuid::Uuid::new_v4().simple()
+            ));
+            std::fs::create_dir_all(root.join("data/projects/ws")).unwrap();
+            std::fs::create_dir_all(root.join("store")).unwrap();
+            let paths = SessionPaths {
+                store_root: root.join("store"),
+                data_root: root.join("data"),
+                link_namespace: LinkNamespace::WorkBuddy,
+                auth_file: root.join("data/auth.info"),
+            };
+            let conn = Connection::open(paths.workbuddy_db()).unwrap();
+            conn.execute_batch(
+            r#"CREATE TABLE sessions (id TEXT, user_id TEXT, title TEXT, custom_title TEXT, cwd TEXT, updated_at INTEGER, is_playground INTEGER, deleted_at INTEGER, session_settings TEXT);
+             INSERT INTO sessions VALUES ('normal-1','u1','真实会话',NULL,'/ws',200,0,NULL,NULL);
+             INSERT INTO sessions VALUES ('prewarm-1','u1',NULL,NULL,'/ws',300,0,NULL,'{"conversationTags":{"wbHomeTaskPrewarm":"1"}}');"#,
+        )
+        .unwrap();
+            drop(conn);
+            std::fs::write(
+                paths.projects_dir().join("ws").join("normal-1.jsonl"),
+                "{}\n",
+            )
+            .unwrap();
+
+            let list = list_sessions_for_user_at(&paths, "u1");
+            let arr = list.as_array().unwrap();
+            assert_eq!(arr.len(), 1, "预热空壳必须被过滤，只保留真实会话: {arr:?}");
+            assert_eq!(arr[0]["id"], "normal-1");
+            let _ = std::fs::remove_dir_all(&root);
         }
     }
 }
