@@ -159,6 +159,14 @@ pub fn switch_account(
         account::find_account(account_id).ok_or_else(|| format!("账号不存在: {account_id}"))?;
     // 档位以账号自身为准：签名里的参数无法表达「用 A 档位操作 B 档位账号」。
     let variant = account::variant_of(&acc);
+    // 网页/手机号登录会话（platform=web）写入 .info 后会被官方桌面端秒判失效并自动注销，
+    // 直接拒绝切换，避免「切过去就秒退」。
+    if variant == WbVariant::Cn && auth_file::is_web_platform_session(&acc) {
+        return Err(format!(
+            "「{}」是网页/手机号登录会话（platform=web），切到官方桌面端后会被立即判定登录失效并自动登出。请删除该账号后重新用微信或 QQ 扫码添加（不要用手机号登录）。",
+            account::account_display_name(&acc)
+        ));
+    }
     let backup = auth_file::backup_auth_file(variant);
 
     let mut copy_report: Option<Value> = None;
