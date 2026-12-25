@@ -362,6 +362,11 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
   /** 覆盖项数量：底部摘要据此提示风险。 */
   const overwriteCount = syncSelections.filter((item) => item.mode === "overwrite").length;
   const linksAvailable = linksMeta?.available ?? true;
+  // 「未读取到本机登录态」「与当前账号相同」只影响会话预览/关联/复制，完全不阻塞切换账号本身。
+  const benignLinksError =
+    linksMeta?.error?.includes("未读取到本机登录态") === true ||
+    linksMeta?.error?.includes("当前账号与目标账号相同") === true;
+  const targetLabel = account ? displayName(account) : "目标账号";
   const summaryMain =
     copyCount > 0 && syncCount > 0
       ? `将复制 ${copyCount} 个、同步 ${syncCount} 个关联会话`
@@ -508,11 +513,30 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
               </AlertDescription>
             </Alert>
           )}
-          {linksMeta?.error && (
+          {linksMeta?.error && benignLinksError && (
+            <Alert variant="warning" className="min-w-0 shrink-0">
+              <CircleAlert />
+              <AlertTitle>本次仅切换账号登录态（不复制/同步会话）</AlertTitle>
+              <AlertDescription className="min-w-0 space-y-1 text-xs leading-5">
+                <p>
+                  {linksMeta.error?.includes("未读取到本机登录态")
+                    ? `「${targetLabel}」在账号库里是有效的（积分正常查询），但官方 WorkBuddy 客户端本地目前没有登录态文件（之前退出登录时被清掉了）。`
+                    : linksMeta.error}
+                </p>
+                <p className="font-medium text-foreground">
+                  不影响切号：直接点击下方「确认切换」，就会把「{targetLabel}」的登录态写入官方客户端并重启生效。
+                </p>
+              </AlertDescription>
+            </Alert>
+          )}
+          {linksMeta?.error && !benignLinksError && (
             <Alert variant="destructive" className="min-w-0 shrink-0">
               <CircleAlert />
-              <AlertTitle>无法检查会话</AlertTitle>
-              <AlertDescription className="min-w-0 break-all">{linksMeta.error}</AlertDescription>
+              <AlertTitle>无法检查会话（不影响仅切换账号）</AlertTitle>
+              <AlertDescription className="min-w-0 space-y-1 break-all">
+                <p>{linksMeta.error}</p>
+                <p>不勾选会话复制或同步时，仍可点击下方「确认切换」仅切换登录账号。</p>
+              </AlertDescription>
             </Alert>
           )}
           {linksMeta?.storeStatus === "unavailable" && (

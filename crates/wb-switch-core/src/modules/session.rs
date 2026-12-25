@@ -346,6 +346,26 @@ pub fn current_user_uid_at(auth_file: &Path) -> Option<String> {
         .map(|s| s.to_string())
 }
 
+/// 会话预览/复制/同步取来源 uid：优先当前生效认证文件；缺失（例如官方客户端登出清空了
+/// 新目录文件而旧目录文件仍在）且不存在退出标记时回退旧路径文件。仅用于会话预览判断，
+/// 不影响 `app_running_blocks_target_write` 的保守安全门禁。
+fn source_uid_for_paths(paths: &SessionPaths, variant: WbVariant) -> Option<String> {
+    if let Some(uid) = current_user_uid_at(&paths.auth_file) {
+        return Some(uid);
+    }
+    let active = variant.active_auth_file_path();
+    let legacy = variant.auth_file_path();
+    if paths.auth_file == active && legacy != active {
+        return current_user_uid_from_pair(&paths.auth_file, Some(&legacy));
+    }
+    None
+}
+
+/// 纯路径级回退读取（便于单测用临时文件验证主路径缺失时的回退行为）。
+fn current_user_uid_from_pair(primary: &Path, fallback: Option<&Path>) -> Option<String> {
+    current_user_uid_at(primary).or_else(|| fallback.and_then(current_user_uid_at))
+}
+
 pub(crate) fn table_exists(conn: &Connection, name: &str) -> bool {
     conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
@@ -1138,7 +1158,7 @@ fn copy_sessions_for_switch_at(
     if target_uid.is_empty() {
         return Err("目标账号缺少 uid，无法复制会话".to_string());
     }
-    let source_uid = current_user_uid_at(&paths.auth_file)
+    let source_uid = source_uid_for_paths(paths, variant)
         .ok_or_else(|| "未读取到本机登录态，无法确定来源账号".to_string())?;
     if source_uid == target_uid {
         return Err("当前账号与目标账号相同，无需复制会话".to_string());
@@ -2247,7 +2267,7 @@ fn session_links_preview_at(
     if target_uid.is_empty() {
         return Err("目标账号缺少 uid，无法同步会话".to_string());
     }
-    let source_uid = current_user_uid_at(&paths.auth_file)
+    let source_uid = source_uid_for_paths(paths, variant)
         .ok_or_else(|| "未读取到本机登录态，无法确定来源账号".to_string())?;
     if source_uid == target_uid {
         return Err("当前账号与目标账号相同，无需同步会话".to_string());
@@ -2842,7 +2862,7 @@ fn sync_sessions_for_switch_at(
     if target_uid.is_empty() {
         return Err("目标账号缺少 uid，无法同步会话".to_string());
     }
-    let source_uid = current_user_uid_at(&paths.auth_file)
+    let source_uid = source_uid_for_paths(paths, variant)
         .ok_or_else(|| "未读取到本机登录态，无法确定来源账号".to_string())?;
     if source_uid == target_uid {
         return Err("当前账号与目标账号相同，无需同步会话".to_string());
@@ -10619,5 +10639,36 @@ mod tests {
             recovery.needs_recovery[0].reason
         );
         assert_eq!(body_bytes(&env, &target_id), target_before);
+    }
+
+    #[cfg(test)]
+    mod source_uid_fallback_tests {
+        use super::*;
+
+        #[test]
+        fn source_uid_falls_back_to_legacy_when_primary_missing() {
+            let dir = std::env::temp_dir().join(format!(
+                "wb_switch_uid_fallback_{}",
+                uuid::Uuid::new_v4().simple()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let primary = dir.join("new.info");
+            let legacy = dir.join("legacy.info");
+            std::fs::write(&legacy, r#"{"account":{"uid":"u-from-legacy"}}"#).unwrap();
+
+            assert_eq!(current_user_uid_at(&primary), None);
+            assert_eq!(
+                current_user_uid_from_pair(&primary, Some(&legacy)).as_deref(),
+                Some("u-from-legacy")
+            );
+
+            std::fs::write(&primary, r#"{"account":{"uid":"u-from-active"}}"#).unwrap();
+            assert_eq!(
+                current_user_uid_from_pair(&primary, Some(&legacy)).as_deref(),
+                Some("u-from-active"),
+                "主路径存在时优先主路径"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }
