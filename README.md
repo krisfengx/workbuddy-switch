@@ -156,6 +156,6 @@ workbuddy-switch status       # 终端查看当前账号
 本仓库采用分层许可：
 
 - **基础代码（MIT）**：上游 [changexbc/workbuddy-switch](https://github.com/changexbc/workbuddy-switch) 快照（tag `upstream-v0.1.62`）及原有 MIT 部分，见 [LICENSE](./LICENSE)。
-- **本仓库新增与修改部分（MIT-NC）**：在 MIT 基础上附加「禁止商业用途」条款；商业使用（转售、付费托管/SaaS、打包进商业产品或服务、付费代管/账号池服务等）需事先取得作者书面授权，见 [LICENSE-MITNC](./LICENSE-MITNC)。
+- **本仓库新增与修改部分（MITNC-1.1）**：采用 [MIT + No Capture License (MITNC-1.1)](https://github.com/the-shop/mitnc)（`NC` = No Capture，不是非商业限制）：对个人、公司、商业使用、fork 与转售保持 MIT 式宽松授权；仅排除「用公开数据训练模型后又限制公众研究访问 / 对前沿模型做 VIP 封闭分发」的 AI 实验室及其关联方，并保留文本与数据挖掘权利。全文见 [LICENSE-MITNC](./LICENSE-MITNC)。
 
-个人、非商业、学术与非商业开源使用不受影响；第三方组件仍遵循各自许可证。
+第三方组件仍遵循各自许可证。
