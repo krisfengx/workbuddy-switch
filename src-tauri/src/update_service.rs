@@ -33,6 +33,7 @@ const BUSY_MESSAGE: &str = "更新任务正在进行中，请稍候";
 const NO_PACKAGE_MESSAGE: &str = "没有可安装的更新包，请先下载更新包";
 const DEMO_DOWNLOAD_MESSAGE: &str = "演示模式已跳过更新下载";
 const DEMO_RESTART_MESSAGE: &str = "演示模式已跳过更新安装";
+const DEV_UPDATE_MESSAGE: &str = "当前为开发构建，不参与正式版自动更新";
 
 /// 更新阶段。前端与托盘菜单都只读这一份状态。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -289,6 +290,17 @@ fn should_rebuild_menu(percent: u8) -> bool {
 ///
 /// 已有更新任务在跑时直接返回忙碌错误，不并发触发第二次检查。
 pub async fn check<R: Runtime>(app: &AppHandle<R>, proxy: Option<&str>, force: bool) -> Value {
+    // 开发构建的版本号只是 Cargo.toml 的基线版本，拿去和 Release 比较只会误报升级，
+    // 也不能让下载安装器覆盖本地开发环境；保持快照 Idle，托盘与前端都不出现升级入口。
+    if update::IS_DEV_BUILD {
+        return json!({
+            "ok": true,
+            "hasUpdate": false,
+            "current": update::APP_VERSION,
+            "dev": true,
+            "message": DEV_UPDATE_MESSAGE,
+        });
+    }
     let Some(_busy) = BusyGuard::acquire() else {
         // 互斥拒绝不写日志到 stderr 之外：托盘文案已表达同一件事。
         eprintln!("[更新] 已有任务在跑，跳过本次检查");
@@ -318,6 +330,9 @@ pub async fn check<R: Runtime>(app: &AppHandle<R>, proxy: Option<&str>, force: b
 pub fn start_download<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
     if crate::is_screenshot_demo() {
         return Err(DEMO_DOWNLOAD_MESSAGE.to_string());
+    }
+    if update::IS_DEV_BUILD {
+        return Err(DEV_UPDATE_MESSAGE.to_string());
     }
     let Some(busy) = BusyGuard::acquire() else {
         eprintln!("[更新] 已有任务在跑，跳过本次下载");
@@ -367,6 +382,9 @@ pub fn start_download<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
 pub async fn restart<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
     if crate::is_screenshot_demo() {
         return Err(DEMO_RESTART_MESSAGE.to_string());
+    }
+    if update::IS_DEV_BUILD {
+        return Err(DEV_UPDATE_MESSAGE.to_string());
     }
     // 无包时返回可读错误（不 panic）。
     let package = take_package_for_install()?;
@@ -420,6 +438,10 @@ pub async fn restart<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
 /// 常驻循环随进程存活，轻量模式（WebView 销毁）与主窗口关闭时同样在跑；
 /// 未带 force 走 core 的 6 小时缓存，因此多数轮次不发网络请求。
 pub fn spawn_periodic_check(app: AppHandle) {
+    if update::IS_DEV_BUILD {
+        eprintln!("[更新] 开发构建跳过后台自动更新检查");
+        return;
+    }
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(FIRST_CHECK_DELAY).await;
         loop {

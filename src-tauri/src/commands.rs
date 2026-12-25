@@ -22,6 +22,8 @@ pub struct AppStatus {
     current: Option<Value>,
     app_path: String,
     version: String,
+    #[serde(rename = "isDev")]
+    is_dev: bool,
     variant: String,
 }
 
@@ -59,6 +61,7 @@ fn build_app_status(variant: WbVariant) -> AppStatus {
             .to_string_lossy()
             .to_string(),
         version: update::APP_VERSION.to_string(),
+        is_dev: update::IS_DEV_BUILD,
         variant: variant.as_str().to_string(),
     }
 }

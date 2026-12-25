@@ -19,6 +19,11 @@ use crate::modules::config::{
 
 /// 应用当前版本（来自 Cargo.toml package.version）。
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// 是否为本地开发 / 调试构建（`tauri dev`、`cargo build` 等 debug profile）。
+///
+/// 开发构建只是恰好沿用了 Cargo.toml 里的版本号，并非该版本的正式安装包；
+/// 前端据此显示「开发版」而非正式版号，并跳过自动更新检查与安装。
+pub const IS_DEV_BUILD: bool = cfg!(debug_assertions);
 pub const GITHUB_OWNER: &str = "krisfengx";
 pub const GITHUB_REPO: &str = "workbuddy-switch";
 

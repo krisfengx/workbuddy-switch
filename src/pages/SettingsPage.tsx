@@ -1292,6 +1292,7 @@ function useAuthFile(): string | undefined {
 /** 自动更新：检查公开 GitHub Releases 源 + 安装签名更新。 */
 function UpdateCard() {
   const version = useAccountsStore((s) => s.status?.version);
+  const isDev = Boolean(useAccountsStore((s) => s.status?.isDev));
   // 阶段与进度来自 Rust 更新服务（托盘同源）：下载完成时按钮换成「重启以完成升级」。
   const snapshot = useUpdateState();
   const [info, setInfo] = useState<UpdateInfo | null>(null);
@@ -1379,7 +1380,17 @@ function UpdateCard() {
     >
       <CardContent className="space-y-0 p-0">
         <div className="border-b border-border/60 px-4 py-3 text-sm sm:px-5">
-          当前版本：<span className="font-mono">v{version || "?"}</span>
+          当前版本：
+          {isDev ? (
+            <>
+              <span className="font-medium">开发版</span>
+              <span className="ml-2 text-xs text-muted-foreground">
+                本地 debug 构建{version ? `（Cargo 基线 ${version}）` : ""}，非正式发布包
+              </span>
+            </>
+          ) : (
+            <span className="font-mono">v{version || "?"}</span>
+          )}
         </div>
 
         <div className="flex min-w-0 items-center justify-between gap-3 border-b border-border/60 bg-muted/25 px-4 py-3 text-sm sm:px-5">
@@ -1422,53 +1433,61 @@ function UpdateCard() {
           </Button></DemoAction>
         </div>
 
-        <div className="flex flex-wrap gap-2 border-b-0 border-border/60 px-4 py-3 sm:px-5">
-          <DemoAction><Button size="sm" variant="outline" onClick={check} disabled={checking}>
-            {checking ? <Loader2 className="animate-spin" /> : <RefreshCw />}
-            检查更新
-          </Button></DemoAction>
-        </div>
+        {isDev ? (
+          <div className="border-b-0 border-border/60 px-4 py-3 text-xs text-muted-foreground sm:px-5">
+            开发构建不参与正式版更新检查与安装，避免安装包覆盖本地开发环境。
+          </div>
+        ) : (
+          <>
+            <div className="flex flex-wrap gap-2 border-b-0 border-border/60 px-4 py-3 sm:px-5">
+              <DemoAction><Button size="sm" variant="outline" onClick={check} disabled={checking}>
+                {checking ? <Loader2 className="animate-spin" /> : <RefreshCw />}
+                检查更新
+              </Button></DemoAction>
+            </div>
 
-        {info?.ok && (
-          <Alert variant="default" className={cn("!w-auto mx-4 my-4 sm:mx-5", info.hasUpdate && "border-primary/35 bg-primary/[0.06]")}>
-            {info.hasUpdate && <ArrowUpCircle className="text-primary" />}
-            <AlertDescription className="space-y-2">
-              <AlertTitle className={cn(info.hasUpdate && "text-primary")}>{info.hasUpdate ? "发现新版本" : "更新检查完成"}</AlertTitle>
-              <div className="text-sm">
-                {info.hasUpdate
-                  ? `发现新版本 v${info.latest}（当前 v${info.current}）`
-                  : `已是最新版本 v${info.current}`}
-                {info.releaseName && <span className="text-muted-foreground"> · {info.releaseName}</span>}
-              </div>
-              {info.hasUpdate && (
-                <DemoAction>
-                  {snapshot.phase === "readyToRestart" ? (
-                    <Button size="sm" onClick={() => void restartNow()} disabled={restarting}>
-                      {restarting ? <Loader2 className="animate-spin" /> : <RefreshCw />}
-                      {restarting ? "正在重启…" : "重启以完成升级"}
-                    </Button>
-                  ) : (
-                    <Button size="sm" onClick={() => setInstallOpen(true)}>
-                      <ArrowUpCircle />
-                      立即升级
-                    </Button>
+            {info?.ok && (
+              <Alert variant="default" className={cn("!w-auto mx-4 my-4 sm:mx-5", info.hasUpdate && "border-primary/35 bg-primary/[0.06]")}>
+                {info.hasUpdate && <ArrowUpCircle className="text-primary" />}
+                <AlertDescription className="space-y-2">
+                  <AlertTitle className={cn(info.hasUpdate && "text-primary")}>{info.hasUpdate ? "发现新版本" : "更新检查完成"}</AlertTitle>
+                  <div className="text-sm">
+                    {info.hasUpdate
+                      ? `发现新版本 v${info.latest}（当前 v${info.current}）`
+                      : `已是最新版本 v${info.current}`}
+                    {info.releaseName && <span className="text-muted-foreground"> · {info.releaseName}</span>}
+                  </div>
+                  {info.hasUpdate && (
+                    <DemoAction>
+                      {snapshot.phase === "readyToRestart" ? (
+                        <Button size="sm" onClick={() => void restartNow()} disabled={restarting}>
+                          {restarting ? <Loader2 className="animate-spin" /> : <RefreshCw />}
+                          {restarting ? "正在重启…" : "重启以完成升级"}
+                        </Button>
+                      ) : (
+                        <Button size="sm" onClick={() => setInstallOpen(true)}>
+                          <ArrowUpCircle />
+                          立即升级
+                        </Button>
+                      )}
+                    </DemoAction>
                   )}
-                </DemoAction>
-              )}
-              {info.releaseUrl && (
-                <DemoAction><Button
-                  variant="link"
-                  size="sm"
-                  className="h-auto p-0"
-                  onClick={() => void openReleaseUrl(info.releaseUrl)}
-                >
-                  打开 GitHub Release
-                </Button></DemoAction>
-              )}
-            </AlertDescription>
-          </Alert>
+                  {info.releaseUrl && (
+                    <DemoAction><Button
+                      variant="link"
+                      size="sm"
+                      className="h-auto p-0"
+                      onClick={() => void openReleaseUrl(info.releaseUrl)}
+                    >
+                      打开 GitHub Release
+                    </Button></DemoAction>
+                  )}
+                </AlertDescription>
+              </Alert>
+            )}
+            <UpdateInstallDialog open={installOpen} onOpenChange={setInstallOpen} />
+          </>
         )}
-        <UpdateInstallDialog open={installOpen} onOpenChange={setInstallOpen} />
       </CardContent>
     </SettingsGroup>
   );

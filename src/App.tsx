@@ -151,6 +151,7 @@ function CompanionDemoFooter() {
 
 function UpdateCenter({ running }: { running: boolean | undefined }) {
   const version = useAccountsStore((s) => s.status?.version);
+  const isDev = Boolean(useAccountsStore((s) => s.status?.isDev));
   const snapshot = useUpdateState();
   const [dialogOpen, setDialogOpen] = useState(false);
   const showCompanion = api.isDesktop() && !demoModeEnabled;
@@ -159,12 +160,14 @@ function UpdateCenter({ running }: { running: boolean | undefined }) {
 
   // 阶段由 Rust 更新服务经 `update-state` 推送（托盘同源），前端不再轮询检查。
   // 已知目标版本时，检查中 / 失败也要保留入口，与托盘「升级到 vX / 点击重试」对齐。
+  // 开发构建不显示正式版号，也不提供更新入口。
   const hasKnownTarget = Boolean(snapshot.latest);
   const hasUpdate =
-    snapshot.phase === "available" ||
-    snapshot.phase === "downloading" ||
-    snapshot.phase === "readyToRestart" ||
-    (hasKnownTarget && (snapshot.phase === "error" || snapshot.phase === "checking"));
+    !isDev &&
+    (snapshot.phase === "available" ||
+      snapshot.phase === "downloading" ||
+      snapshot.phase === "readyToRestart" ||
+      (hasKnownTarget && (snapshot.phase === "error" || snapshot.phase === "checking")));
   const updateHint =
     snapshot.phase === "downloading"
       ? snapshot.percent === null
@@ -189,7 +192,16 @@ function UpdateCenter({ running }: { running: boolean | undefined }) {
             </>
           )}
           <div className="ml-auto flex shrink-0 items-center gap-1.5">
-            <span className="text-sidebar-foreground/50">v{version || "?"}</span>
+            {isDev ? (
+              <span
+                className="rounded border border-sidebar-border px-1.5 py-0.5 text-[11px] leading-none text-sidebar-foreground/60"
+                title={version ? `本地开发构建（Cargo 基线版本 ${version}，非正式安装包）` : "本地开发构建（非正式安装包）"}
+              >
+                开发版
+              </span>
+            ) : (
+              <span className="text-sidebar-foreground/50">v{version || "?"}</span>
+            )}
             {hasUpdate && (
               <Tooltip>
                 <TooltipTrigger asChild>

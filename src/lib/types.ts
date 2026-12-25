@@ -49,6 +49,8 @@ export interface AppStatus {
   } | null;
   appPath: string;
   version: string;
+  /** 是否为本地开发/调试构建（debug 编译）：开发版不显示正式版号、不参与自动更新。 */
+  isDev?: boolean;
   /** 上述字段所属档位；缺省按国内版处理。 */
   variant?: WbVariant;
 }

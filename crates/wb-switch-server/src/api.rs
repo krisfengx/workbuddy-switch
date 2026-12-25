@@ -282,6 +282,7 @@ async fn api_status(RawQuery(query): RawQuery) -> Response {
         "current": current,
         "appPath": auth_file::workbuddy_app_path(variant).to_string_lossy(),
         "version": update::APP_VERSION,
+        "isDev": update::IS_DEV_BUILD,
         "variant": variant.as_str(),
     }))
 }
