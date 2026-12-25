@@ -9,7 +9,8 @@
     "x64"
   ],
   "files": [
-    "bin"
+    "bin",
+    "LICENSE-MITNC"
   ],
-  "license": "MIT"
+  "license": "SEE LICENSE IN LICENSE-MITNC"
 }
