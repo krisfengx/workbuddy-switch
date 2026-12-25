@@ -581,6 +581,7 @@ pub async fn switch_account(
     share_sessions: Option<bool>,
     copy_session_ids: Option<Vec<String>>,
     sync_selections: Option<Value>,
+    copy_space_folders: Option<Vec<String>>,
 ) -> Result<Value, String> {
     if account_id.trim().is_empty() {
         return Err("缺少 accountId".to_string());
@@ -594,6 +595,7 @@ pub async fn switch_account(
     let progress: switch::ProgressFn = Box::new(move |message| {
         let _ = app.emit("switch-progress", json!({ "message": message }));
     });
+    let space_folders = copy_space_folders.unwrap_or_default();
     tauri::async_runtime::spawn_blocking(move || {
         switch::switch_account(
             Some(&progress),
@@ -602,6 +604,7 @@ pub async fn switch_account(
             share_sessions,
             &copy_ids,
             &sync_selections,
+            &space_folders,
         )
     })
     .await

@@ -98,6 +98,7 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
   const [linksMeta, setLinksMeta] = useState<SessionLinksMeta | null>(null);
   const [hotSwitch, setHotSwitch] = useState(true);
   const [spaceFolders, setSpaceFolders] = useState<string[]>([]);
+  const [selectedSpaces, setSelectedSpaces] = useState<Set<string>>(new Set());
 
   const variant = accountVariant(account);
   const accountId = account?.id;
@@ -128,6 +129,7 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
     if (!open || !accountId) return;
     let cancelled = false;
     setSelected(new Set());
+    setSelectedSpaces(new Set());
     setExpanded(new Set());
     setPermCheck(null);
     setError("");
@@ -184,6 +186,15 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
     });
   }
 
+  function toggleEmptySpace(key: string) {
+    setSelectedSpaces((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  }
+
   async function doSwitch() {
     if (!account) return;
     setBusy(true);
@@ -191,7 +202,8 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
     setError("");
     const requestedCopy = selected.size > 0;
     const requestedSync = syncSelections.length > 0;
-    const useHotSwitch = hotSwitch && selected.size === 0 && requestedSync === false;
+    const useHotSwitch =
+      hotSwitch && selected.size === 0 && requestedSync === false && selectedSpaces.size === 0;
     try {
       const res = await api.switchAccount({
         accountId: account.id,
@@ -199,6 +211,8 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
         copySessionIds: !useHotSwitch && requestedCopy ? [...selected] : undefined,
         // 勾选绑定预览凭据；执行前后端会重新校验，版本变化则跳过该项。
         syncSelections: !useHotSwitch && requestedSync ? syncSelections : undefined,
+        copySpaceFolders:
+          !useHotSwitch && selectedSpaces.size > 0 ? [...selectedSpaces] : undefined,
       });
       const nickname = displayName(account);
       const parts: string[] = [];
@@ -208,6 +222,14 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
       const copyErrors = copyReport?.errors ?? [];
       if (copiedCount > 0) parts.push(`已复制 ${copiedCount} 个会话`);
       if (linkedCount > 0) parts.push(`已关联 ${linkedCount} 个之前复制过的会话`);
+      const spaceReport = res.spaceCopy;
+      const spaceCopied = spaceReport?.copied?.length ?? 0;
+      const spaceExisting = spaceReport?.alreadyPresent?.length ?? 0;
+      if (spaceCopied > 0) parts.push(`已新建空间分组 ${spaceCopied} 个`);
+      if (spaceExisting > 0) parts.push(`${spaceExisting} 个空间分组已存在`);
+      if (spaceReport?.errors && spaceReport.errors.length > 0) {
+        toast.warning("部分空间未复制", { description: spaceReport.errors.join("；") });
+      }
       if (copyErrors.length > 0) parts.push(`会话复制失败 ${copyErrors.length} 个`);
       const syncReport = res.sessionSync;
       const syncedItems = syncReport?.synced ?? [];
@@ -378,27 +400,28 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
     linksMeta?.error?.includes("未读取到本机登录态") === true ||
     linksMeta?.error?.includes("当前账号与目标账号相同") === true;
   const targetLabel = account ? displayName(account) : "目标账号";
+  const summaryParts: string[] = [];
+  if (copyCount > 0) summaryParts.push(`复制 ${copyCount} 个会话`);
+  if (syncCount > 0) summaryParts.push(`同步 ${syncCount} 个关联会话`);
+  if (selectedSpaces.size > 0) summaryParts.push(`复制 ${selectedSpaces.size} 个空间`);
   const summaryMain =
-    copyCount > 0 && syncCount > 0
-      ? `将复制 ${copyCount} 个、同步 ${syncCount} 个关联会话`
-      : copyCount > 0
-        ? `将复制 ${copyCount} 个会话`
-        : syncCount > 0
-          ? `将同步 ${syncCount} 个关联会话`
-          : "本次仅切换账号";
-  const canHotSwitch = copyCount === 0 && syncCount === 0;
+    summaryParts.length > 0 ? `将${summaryParts.join("、")}` : "本次仅切换账号";
+  const canHotSwitch =
+    copyCount === 0 && syncCount === 0 && selectedSpaces.size === 0;
   const summarySub =
     overwriteCount > 0
       ? `其中 ${overwriteCount} 个会替换目标账号的完整内容`
       : canHotSwitch && hotSwitch
         ? "热切换：不重启客户端，仅写入登录态"
-        : copyCount === 0 && syncCount === 0
-          ? "未选择复制或同步会话"
-          : copyCount === 0
-            ? "未选择复制会话"
-            : syncCount === 0
-              ? "未选择同步会话"
-              : null;
+        : selectedSpaces.size > 0 && copyCount === 0 && syncCount === 0
+          ? `将复制 ${selectedSpaces.size} 个空间分组（不含任务）`
+          : copyCount === 0 && syncCount === 0
+            ? "未选择复制或同步会话"
+            : copyCount === 0
+              ? "未选择复制会话"
+              : syncCount === 0
+                ? "未选择同步会话"
+                : null;
   const needsPermission = error.includes("无权限");
   // 复制会话只列出磁盘上有 .jsonl 正文（hasHistory）的会话；无正文的预热空壳/草稿没有可复制内容。
   const copyableSessions = sessions.filter((s) => s.hasHistory);
@@ -454,6 +477,7 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
         <SessionTreeList
           sessions={copyableSessions}
           spaceFolders={spaceFolders}
+          emptySpaceSelection={{ selected: selectedSpaces, onToggle: toggleEmptySpace }}
           selected={selected}
           expanded={expanded}
           onToggleSession={toggleSession}
@@ -617,7 +641,7 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
               <div className="text-xs text-muted-foreground">
                 {canHotSwitch
                   ? "直接写入登录态并清理退出标记，由客户端自动重载；勾选复制/同步会话时自动改为重启模式。"
-                  : "当前已选择会话复制/同步，需要先关闭客户端写入会话，因此本次将重启。"}
+                  : "当前已选择会话或空间复制/同步，需要先关闭客户端写入，因此本次将重启。"}
               </div>
             </div>
             <Switch

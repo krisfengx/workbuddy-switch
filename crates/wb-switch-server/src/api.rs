@@ -834,6 +834,15 @@ async fn api_switch(Json(body): Json<Value>) -> Response {
                 .collect()
         })
         .unwrap_or_default();
+    let copy_space_folders: Vec<String> = body
+        .get("copySpaceFolders")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
     // 同步选择与桌面端同形（[{groupId, previewToken, mode}]），形状由 core 校验。
     let sync_selections = match session::parse_sync_selections(body.get("syncSelections")) {
         Ok(selections) => selections,
@@ -861,6 +870,7 @@ async fn api_switch(Json(body): Json<Value>) -> Response {
             share_sessions,
             &copy_ids,
             &sync_selections,
+            &copy_space_folders,
         )
     })
     .await;

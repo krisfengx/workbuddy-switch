@@ -432,6 +432,8 @@ export interface SwitchResult {
   hotSwitched?: boolean;
   backup: string | null;
   sessionCopy?: SessionCopyReport;
+  /** 勾选复制的空间分组报告（仅克隆空间归属本身，不复制会话行）。 */
+  spaceCopy?: { copied?: string[]; alreadyPresent?: string[]; errors?: string[] };
   /** 本次的会话同步报告（未勾选同步时不返回）；含跳过与失败原因，不只是成功数。 */
   sessionSync?: SessionSyncReport;
   sessionRecovery?: SessionRecoveryReport;

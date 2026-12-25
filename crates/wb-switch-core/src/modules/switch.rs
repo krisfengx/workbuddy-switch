@@ -145,6 +145,7 @@ pub fn switch_account(
     share_sessions: bool,
     copy_session_ids: &[String],
     sync_selections: &[SyncSelection],
+    copy_space_folders: &[String],
 ) -> Result<Value, String> {
     let progress = |message: &str| {
         eprintln!("[switch] progress: {message}");
@@ -165,6 +166,13 @@ pub fn switch_account(
     let mut sync_report: Option<Value> = None;
     let mut recovery_report: Option<Value> = None;
     let mut space_repair_count: usize = 0;
+    let mut space_copy_report: Option<Value> = None;
+    if !restart && !copy_space_folders.is_empty() {
+        return Err(
+            "复制空间分组需要先关闭并重启官方客户端（restart=true），本次已拒绝热切换写入"
+                .to_string(),
+        );
+    }
     if restart {
         progress("正在关闭 WorkBuddy…");
         close_workbuddy(variant, 20)?;
@@ -245,6 +253,16 @@ pub fn switch_account(
             // 旧的「全体转移」兼容路径（默认关闭），Rust 版暂未实现
             session_report = Some(json!({"error": "share_sessions 兼容路径暂未在 Rust 版实现"}));
         }
+        // 勾选的空间分组复制（仅克隆空间结构本身，客户端已关闭，可安全写库）。
+        if !copy_space_folders.is_empty() {
+            progress("正在复制所选空间分组…");
+            space_copy_report = Some(
+                match session::copy_spaces_for_switch(&acc, copy_space_folders) {
+                    Ok(report) => report,
+                    Err(error) => json!({ "copied": [], "alreadyPresent": [], "errors": [error] }),
+                },
+            );
+        }
         // 本次复制/同步新留下的未完成操作：不带着不一致的会话内容写认证并启动 App
         // （design §5 / R5）。未完成写入也不在这里被报告成成功——错误已在各自报告里，
         // 这里只决定「暂停」。未开始写入的失败（预览过期、源会话被删等）不产生操作记录，
@@ -296,6 +314,9 @@ pub fn switch_account(
     });
     if let Some(c) = copy_report {
         result["sessionCopy"] = c;
+    }
+    if let Some(sc) = space_copy_report {
+        result["spaceCopy"] = sc;
     }
     if let Some(s) = session_report {
         result["sessionShare"] = s;

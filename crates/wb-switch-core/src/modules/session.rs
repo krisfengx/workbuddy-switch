@@ -337,6 +337,165 @@ pub fn current_user_uid(variant: WbVariant) -> Option<String> {
     current_user_uid_at(&variant.active_auth_file_path())
 }
 
+/// 把勾选的「空间」（含暂无任务、无可复制会话的空间）按空间结构复制到目标账号名下。
+///
+/// 与复制会话区分开：只克隆 `spaces` 与 `space_folders` 归属关系（复用已有同目录/同名分组），
+/// 不复制会话行，因此不会带入预热空壳或无正文草稿。返回 `{copied, alreadyPresent, errors}`。
+pub fn copy_spaces_for_switch(
+    target_acc: &Value,
+    folder_paths: &[String],
+) -> Result<Value, String> {
+    let variant = account::variant_of(target_acc);
+    let paths = SessionPaths::for_variant(variant);
+    copy_spaces_for_switch_at(
+        &paths,
+        variant,
+        target_acc,
+        folder_paths,
+        process::is_workbuddy_running,
+    )
+}
+
+fn copy_spaces_for_switch_at(
+    paths: &SessionPaths,
+    variant: WbVariant,
+    target_acc: &Value,
+    folder_paths: &[String],
+    is_app_running: impl Fn(WbVariant) -> bool,
+) -> Result<Value, String> {
+    if folder_paths.is_empty() {
+        return Ok(json!({ "copied": [], "alreadyPresent": [], "errors": [] }));
+    }
+    ensure_session_copy_supported(paths, variant)?;
+    let target_uid = account_uid(target_acc);
+    if target_uid.is_empty() {
+        return Err("目标账号缺少 uid，无法复制空间".to_string());
+    }
+    let source_uid = source_uid_for_paths(paths, variant)
+        .ok_or_else(|| "未读取到本机登录态，无法确定来源账号".to_string())?;
+    if source_uid == target_uid {
+        return Err("当前账号与目标账号相同，无需复制空间".to_string());
+    }
+    if app_running_blocks_target_write(paths, variant, &target_uid, &is_app_running) {
+        return Err(SESSION_COPY_APP_RUNNING.to_string());
+    }
+    let db = paths.workbuddy_db();
+    if !db.is_file() {
+        return Err("会话数据不存在，未复制空间".to_string());
+    }
+    let _ops_lock = session_link::try_acquire_variant_ops_lock(paths, variant)?;
+    if app_running_blocks_target_write(paths, variant, &target_uid, &is_app_running) {
+        return Err(SESSION_COPY_APP_RUNNING.to_string());
+    }
+    // 写库前备份（与会话复制同规范）；备份失败不执行写入。
+    backup_workbuddy_db(paths, &paths.backup_root())?;
+    let conn = open_db(&db, false).ok_or_else(|| "无法打开会话数据库，未复制空间".to_string())?;
+    if !table_exists(&conn, "spaces") || !table_exists(&conn, "space_folders") {
+        return Ok(json!({
+            "copied": [],
+            "alreadyPresent": [],
+            "errors": ["当前客户端版本不支持空间表，未复制空间"],
+        }));
+    }
+
+    let norm = |p: &str| {
+        p.trim()
+            .trim_end_matches(['/', '\\'])
+            .replace('\\', "/")
+            .to_lowercase()
+    };
+    let source_spaces = active_spaces_for_user(&conn, &source_uid)?;
+    // 记录目标已有的空间 id 集合，用于区分「复用已有」与「本次新建」。
+    let before_target_ids: std::collections::HashSet<String> =
+        active_spaces_for_user(&conn, &target_uid)?
+            .iter()
+            .filter_map(|r| {
+                r.iter()
+                    .find(|(k, _)| k == "id")
+                    .and_then(|(_, v)| value_text(v).map(str::to_string))
+            })
+            .collect();
+
+    let mut copied: Vec<String> = Vec::new();
+    let mut already_present: Vec<String> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+
+    for folder_path in folder_paths {
+        let target_norm = norm(folder_path);
+        if target_norm.is_empty() {
+            continue;
+        }
+        let label = folder_path
+            .trim_end_matches(['/', '\\'])
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(folder_path)
+            .to_string();
+
+        let matched = source_spaces.iter().find(|row| {
+            let field_str = |name: &str| {
+                row.iter()
+                    .find(|(k, _)| k == name)
+                    .and_then(|(_, v)| value_text(v))
+            };
+            if field_str("primary_folder_path")
+                .map(|p| norm(p) == target_norm)
+                .unwrap_or(false)
+            {
+                return true;
+            }
+            field_str("id")
+                .map(|sid| {
+                    read_table_rows_where(&conn, "space_folders", "space_id", sid)
+                        .unwrap_or_default()
+                        .iter()
+                        .any(|fr| {
+                            fr.iter()
+                                .find(|(k, _)| k == "path")
+                                .and_then(|(_, v)| value_text(v))
+                                .map(|p| norm(p) == target_norm)
+                                .unwrap_or(false)
+                        })
+                })
+                .unwrap_or(false)
+        });
+
+        let Some(src_space) = matched else {
+            errors.push(format!("{label}：未找到源空间记录"));
+            continue;
+        };
+        let Some(src_id) = src_space
+            .iter()
+            .find(|(k, _)| k == "id")
+            .and_then(|(_, v)| value_text(v))
+        else {
+            errors.push(format!("{label}：源空间缺少 id"));
+            continue;
+        };
+        let src_folders =
+            read_table_rows_where(&conn, "space_folders", "space_id", src_id).unwrap_or_default();
+        match ensure_space_for_target_account(src_space, &src_folders, &conn, &target_uid) {
+            Ok(Some(new_space_id)) => {
+                if before_target_ids.contains(&new_space_id) {
+                    already_present.push(label);
+                } else {
+                    copied.push(label);
+                }
+            }
+            Ok(None) => {
+                already_present.push(label);
+            }
+            Err(e) => errors.push(format!("{label}：{e}")),
+        }
+    }
+
+    Ok(json!({
+        "copied": copied,
+        "alreadyPresent": already_present,
+        "errors": errors,
+    }))
+}
+
 /// 读取该用户已注册的活跃空间目录路径（`spaces` + `space_folders`，`deleted_at` 为 NULL 或 -1）。
 ///
 /// 官方侧栏「空间」分组列表来自这张表而不是当前会话行：某空间只有预热占位或已删会话时，
@@ -10824,6 +10983,87 @@ mod tests {
                 ],
                 "deleted_at=-1 的活跃空间都应保留（即便暂无任务），正时间戳已删除和他人空间不列"
             );
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        #[test]
+        fn copy_empty_space_clones_space_row_not_sessions_and_is_idempotent() {
+            let root = std::env::temp_dir().join(format!(
+                "wb_switch_copy_empty_space_{}",
+                uuid::Uuid::new_v4().simple()
+            ));
+            std::fs::create_dir_all(root.join("data/projects")).unwrap();
+            std::fs::create_dir_all(root.join("store")).unwrap();
+            let paths = SessionPaths {
+                store_root: root.join("store"),
+                data_root: root.join("data"),
+                link_namespace: LinkNamespace::WorkBuddy,
+                auth_file: root.join("data/auth.info"),
+            };
+            let conn = Connection::open(paths.workbuddy_db()).unwrap();
+            conn.execute_batch(
+            r#"CREATE TABLE sessions (id TEXT, user_id TEXT, title TEXT, deleted_at INTEGER, space_id TEXT);
+             CREATE TABLE spaces (id TEXT PRIMARY KEY, user_id TEXT, name TEXT, primary_folder_path TEXT, deleted_at INTEGER, created_at INTEGER, updated_at INTEGER);
+             CREATE TABLE space_folders (space_id TEXT, path TEXT, sort_order INTEGER);
+             INSERT INTO spaces VALUES ('s-src','uid-a','Craft-Anything','E:\ws\Craft-Anything',-1,100,100);
+             INSERT INTO space_folders VALUES ('s-src','E:\ws\Craft-Anything',0);"#,
+        )
+        .unwrap();
+            drop(conn);
+            std::fs::write(
+                &paths.auth_file,
+                r#"{"account":{"uid":"uid-a","nickname":"源账号"}}"#,
+            )
+            .unwrap();
+
+            let target_acc = json!({"uid": "uid-b", "variant": "cn"});
+            let folders = vec!["E:/ws/Craft-Anything".to_string()];
+            let first =
+                copy_spaces_for_switch_at(&paths, WbVariant::Cn, &target_acc, &folders, |_| false)
+                    .expect("复制空空间应成功");
+            assert_eq!(first["copied"], json!(["Craft-Anything"]));
+            assert_eq!(first["errors"], json!([]));
+
+            let check = Connection::open(paths.workbuddy_db()).unwrap();
+            let n_spaces: i64 = check
+                .query_row(
+                    "SELECT COUNT(*) FROM spaces WHERE user_id = 'uid-b'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let n_sessions: i64 = check
+                .query_row(
+                    "SELECT COUNT(*) FROM sessions WHERE user_id = 'uid-b'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(n_spaces, 1, "目标账号应新建 1 条空间行");
+            assert_eq!(n_sessions, 0, "空空间复制绝不能伪造会话行");
+            let n_folders: i64 = check
+            .query_row(
+                "SELECT COUNT(*) FROM space_folders sf JOIN spaces s ON s.id = sf.space_id WHERE s.user_id = 'uid-b'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+            assert_eq!(n_folders, 1, "目标空间应有对应 space_folders 映射");
+
+            // 幂等：再次复制复用已有分组，不重复建行
+            let second =
+                copy_spaces_for_switch_at(&paths, WbVariant::Cn, &target_acc, &folders, |_| false)
+                    .expect("重复复制空空间应成功");
+            assert_eq!(second["alreadyPresent"], json!(["Craft-Anything"]));
+            let n_spaces2: i64 = check
+                .query_row(
+                    "SELECT COUNT(*) FROM spaces WHERE user_id = 'uid-b'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(n_spaces2, 1, "重复复制不得产生重复空间行");
+            drop(check);
             let _ = std::fs::remove_dir_all(&root);
         }
     }

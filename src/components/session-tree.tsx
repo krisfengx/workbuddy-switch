@@ -147,6 +147,7 @@ export function buildSessionTree(sessions: Session[]): KindGroup[] {
 export function SessionTreeList({
   sessions,
   spaceFolders,
+  emptySpaceSelection,
   selected,
   expanded,
   onToggleSession,
@@ -158,6 +159,8 @@ export function SessionTreeList({
   sessions: Session[];
   /** 已注册空间目录：用于补全「暂无任务」的空分组（切号弹窗传，会话管理页不传即不变）。 */
   spaceFolders?: string[];
+  /** 空分组的勾选集合与切换回调（传入时空分组提供勾选框，可勾选复制空间本身）。 */
+  emptySpaceSelection?: { selected: Set<string>; onToggle: (key: string) => void };
   selected: Set<string>;
   /** 展开的节点：任务 / 空间 / 文件夹 key。 */
   expanded: Set<string>;
@@ -235,13 +238,31 @@ export function SessionTreeList({
                 const folderOpen = expanded.has(folder.key);
                 const folderSel = selectionState(folder.sessions, selected);
                 if (folder.sessions.length === 0) {
-                  // 已注册但当前没有可复制任务的空间：保留分组头并显示「暂无任务」，不提供勾选框。
+                  const checked = emptySpaceSelection?.selected.has(folder.key) ?? false;
+                  const onToggleEmpty = () => emptySpaceSelection?.onToggle(folder.key);
                   return (
                     <div key={folder.key}>
-                      <div className="flex items-center gap-1.5 px-1.5 py-0.5 pl-7 text-muted-foreground">
-                        <span className="size-3.5 shrink-0" aria-hidden="true" />
-                        <Folder className="size-3.5 shrink-0" />
-                        <span className="min-w-0 flex-1 truncate text-sm text-foreground/80">{folder.label}</span>
+                      <div className="flex items-center gap-1.5 px-1.5 py-0.5 pl-7">
+                        {emptySpaceSelection ? (
+                          <TreeCheckbox
+                            allOn={checked}
+                            someOn={false}
+                            onChange={onToggleEmpty}
+                            ariaLabel={`选择空间 ${folder.label}`}
+                          />
+                        ) : (
+                          <span className="size-3.5 shrink-0" aria-hidden="true" />
+                        )}
+                        <Folder className="size-3.5 shrink-0 text-muted-foreground" />
+                        <button
+                          type="button"
+                          disabled={!emptySpaceSelection}
+                          onClick={onToggleEmpty}
+                          title={emptySpaceSelection ? `勾选复制「${folder.label}」空间分组到目标账号` : folder.label}
+                          className="min-w-0 flex-1 truncate rounded px-1 py-0.5 text-left text-sm text-foreground/80 enabled:hover:bg-accent/50"
+                        >
+                          {folder.label}
+                        </button>
                       </div>
                       <div className="pl-14 pb-1 text-xs text-muted-foreground/80">暂无任务</div>
                     </div>
