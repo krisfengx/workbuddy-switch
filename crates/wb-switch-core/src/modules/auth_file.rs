@@ -141,26 +141,6 @@ fn jwt_claims(token: &Value) -> Option<Map<String, Value>> {
         .cloned()
 }
 
-/// access_token 是否来自网页 / 手机号登录通道（JWT 带 `platform: web`）。
-///
-/// 实测这类会话被写入 `.info` 交给官方桌面端后约 30 秒内会被服务端判定失效：
-/// 官方客户端刷新 token 收到 401，随即调用 `/v2/plugin/auth/logout` 吊销整条会话，
-/// 表现为「切过去就秒退、refresh token revoked」。微信/QQ 扫码登录得到的会话没有
-/// `platform` 声明，桌面端可长期保持。
-pub fn is_web_platform_session(acc: &Value) -> bool {
-    let Some(token) = secret_value(acc, "access_token") else {
-        return false;
-    };
-    jwt_claims(&token)
-        .and_then(|claims| {
-            claims
-                .get("platform")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-        })
-        .is_some_and(|platform| platform.eq_ignore_ascii_case("web"))
-}
-
 fn epoch_ms_to_sec_ts(v: i64) -> i64 {
     // 兼容历史数据中秒级时间戳（小于 10^11 视为秒）。
     if v > 0 && v < 100_000_000_000 {
@@ -905,19 +885,5 @@ mod tests {
             read_auth_file_at(&path).unwrap()["auth"]["accessToken"],
             "NEW_AT"
         );
-    }
-
-    #[test]
-    fn web_platform_session_is_detected_from_jwt_claims() {
-        use base64::Engine as _;
-        let enc = |v: Value| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(v.to_string());
-        let make = |payload: Value| format!("{}.{}.sig", enc(json!({"alg": "none"})), enc(payload));
-        let web = make(json!({"platform": "web", "sub": "u1"}));
-        let scan = make(json!({"sub": "u1"}));
-        assert!(is_web_platform_session(&json!({"access_token": web})));
-        assert!(!is_web_platform_session(&json!({"access_token": scan})));
-        assert!(!is_web_platform_session(
-            &json!({"access_token": "not-a-jwt"})
-        ));
     }
 }

@@ -195,20 +195,6 @@ pub async fn oauth_poll(login_id: &str) -> Value {
         return json!({"done": false});
     }
 
-    // 网页/手机号登录通道签发的会话（JWT 带 platform=web）在官方桌面端会被秒判失效并
-    // 自动注销服务端会话，不能用于桌面切号；在入库前拦下并提示改用微信/QQ 扫码。
-    if variant == WbVariant::Cn
-        && crate::modules::auth_file::is_web_platform_session(
-            &json!({ "access_token": access_token.clone() }),
-        )
-    {
-        return fail_oauth(
-            login_id,
-            "检测到这是网页/手机号登录会话（platform=web），切到官方桌面端后会被立即判定登录失效并自动登出。请重新打开登录页，使用微信或 QQ 扫码登录（不要用手机号登录）。"
-                .to_string(),
-        );
-    }
-
     let domain = data.get("domain").and_then(|v| v.as_str()).unwrap_or("");
     if let Some(error) = domain_mismatch_error(variant, domain) {
         return fail_oauth(login_id, error);
