@@ -19,8 +19,18 @@ indexmap = { path = "vendor-patched/indexmap" }
 # 开发构建（tauri dev）性能：
 # serde_json / regex 等依赖在默认 debug (opt-level=0) 下解析百 MB 级会话日志比安装版慢 10~30 倍。
 # 这里只把第三方依赖按 opt-level=3 编译，自身代码用 opt-level=1 兼顾编译速度与本地扫描性能。
+#
+# 体积控制：本机工具链为 x86_64-pc-windows-gnu，DWARF 调试信息直接嵌在
+# exe/dll/rlib 里（没有独立 PDB），默认 debug=2 会让单个测试 exe 达到 150~490 MB、
+# target/debug 轻松涨到几十 GB。这里只给自己代码保留行号表，依赖与 build script
+# 一律不打调试信息：运行速度不变，产物体积大幅下降。
 [profile.dev]
 opt-level = 1
+debug = 1
 
 [profile.dev.package."*"]
 opt-level = 3
+debug = false
+
+[profile.dev.build-override]
+debug = false
