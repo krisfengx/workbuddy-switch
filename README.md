@@ -1,6 +1,6 @@
 # workbuddy-switch
 
-> **项目来源**：本项目基于 [changexbc/workbuddy-switch](https://github.com/changexbc/workbuddy-switch) 的最后一版继续开发。原上游仓库现已删除，本仓库为独立维护的后续版本，后续修复与新特性均在此处更新。
+> **项目来源**：本项目基于 changexbc/workbuddy-switch 的最后一版继续开发。原上游仓库现已删除，本仓库为独立维护的后续版本，后续修复与新特性均在此处更新。上游最后一版是 0.1.62（源码快照见本仓库 tag `upstream-v0.1.62`）。
 
 WorkBuddy、CodeBuddy IDE、CodeBuddy CLI 与 VS Code CodeBuddy 插件账号切换桌面 App（Tauri），四者均支持国内版 / 国际版，并提供积分到期与 Token 用量监控。
 
@@ -155,7 +155,7 @@ workbuddy-switch status       # 终端查看当前账号
 
 本仓库采用分层许可：
 
-- **基础代码（MIT）**：上游 [changexbc/workbuddy-switch](https://github.com/changexbc/workbuddy-switch) 快照（tag `upstream-v0.1.62`）及原有 MIT 部分，见 [LICENSE](./LICENSE)。
+- **基础代码（MIT）**：上游 changexbc/workbuddy-switch 最后一版（0.1.62，快照见 tag `upstream-v0.1.62`）及原有 MIT 部分，见 [LICENSE](./LICENSE)。
 - **本仓库新增与修改部分（MITNC-1.1）**：采用 [MIT + No Capture License (MITNC-1.1)](https://github.com/the-shop/mitnc)（`NC` = No Capture，不是非商业限制）：对个人、公司、商业使用、fork 与转售保持 MIT 式宽松授权；仅排除「用公开数据训练模型后又限制公众研究访问 / 对前沿模型做 VIP 封闭分发」的 AI 实验室及其关联方，并保留文本与数据挖掘权利。全文见 [LICENSE-MITNC](./LICENSE-MITNC)。
 
 第三方组件仍遵循各自许可证。
