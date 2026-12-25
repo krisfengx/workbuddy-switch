@@ -427,6 +427,9 @@ export interface SwitchResult {
   account: string;
   /** 目标账号自身档位；缺省按国内版处理。 */
   variant?: WbVariant;
+  /** 本次是否重启了官方客户端（false 表示热切换写入、由客户端自动重载）。 */
+  restarted?: boolean;
+  hotSwitched?: boolean;
   backup: string | null;
   sessionCopy?: SessionCopyReport;
   /** 本次的会话同步报告（未勾选同步时不返回）；含跳过与失败原因，不只是成功数。 */

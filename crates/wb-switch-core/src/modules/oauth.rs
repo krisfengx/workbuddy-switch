@@ -55,11 +55,38 @@ fn oauth_account_url(variant: WbVariant, state: &str) -> String {
     )
 }
 
+/// OAuth 登录请求头：对齐官方客户端与 `workbuddy-manager` 的登录通道形态。
+///
+/// 不再使用默认的 Mac Chrome 浏览器 UA、也不裸发无 Origin 请求（否则登录接口来源
+/// 与后续刷新/桌面使用的客户端来源不一致，容易触发服务端会话风控）。
+fn oauth_client_headers(variant: WbVariant, access_token: Option<&str>) -> HashMap<String, String> {
+    let origin = match variant {
+        WbVariant::Cn => "https://www.codebuddy.cn",
+        WbVariant::Ai => "https://www.workbuddy.ai",
+    };
+    let ua = match variant {
+        WbVariant::Cn => "WorkBuddy/5.13.4",
+        WbVariant::Ai => "WorkBuddyAI/5.13.4",
+    };
+    let mut h = HashMap::new();
+    h.insert("Content-Type".to_string(), "application/json".to_string());
+    h.insert("Accept".to_string(), "application/json".to_string());
+    h.insert("Origin".to_string(), origin.to_string());
+    h.insert("Referer".to_string(), format!("{origin}/"));
+    h.insert("X-CodeBuddy-Request".to_string(), "1".to_string());
+    h.insert("User-Agent".to_string(), ua.to_string());
+    if let Some(tok) = access_token {
+        h.insert("Authorization".to_string(), format!("Bearer {tok}"));
+    }
+    h
+}
+
 /// 发起登录：向官方申请 state，返回 loginId / verificationUri / expiresIn。
 pub async fn oauth_start(variant: WbVariant) -> Result<Value, String> {
     let login_id = format!("wb_{}", uuid::Uuid::new_v4().simple());
     let url = oauth_state_url(variant);
-    let resp = http_request(&url, "POST", Some(json!({})), None).await;
+    let headers = oauth_client_headers(variant, None);
+    let resp = http_request(&url, "POST", Some(json!({})), Some(&headers)).await;
     let data = resp.get("data").cloned().unwrap_or_else(|| json!({}));
     let state = data
         .get("state")
@@ -151,7 +178,8 @@ pub async fn oauth_poll(login_id: &str) -> Value {
     };
 
     let url = oauth_token_url(variant, &state);
-    let resp = http_request(&url, "GET", None, None).await;
+    let headers = oauth_client_headers(variant, None);
+    let resp = http_request(&url, "GET", None, Some(&headers)).await;
     let code = resp.get("code").and_then(|v| v.as_i64()).unwrap_or(-1);
     if code != 0 && code != 200 {
         return json!({"done": false});
@@ -174,11 +202,7 @@ pub async fn oauth_poll(login_id: &str) -> Value {
 
     // 拉取账号信息
     let account_url = oauth_account_url(variant, &state);
-    let mut headers = HashMap::new();
-    headers.insert(
-        "Authorization".to_string(),
-        format!("Bearer {access_token}"),
-    );
+    let mut headers = oauth_client_headers(variant, Some(&access_token));
     if !domain.is_empty() {
         headers.insert("X-Domain".to_string(), domain.to_string());
     }
@@ -341,6 +365,33 @@ mod tests {
                 "{}/v2/plugin/login/account?state=st-1",
                 WbVariant::Cn.api_endpoint()
             )
+        );
+        // 国内版走 CLI 插件登录通道（与 workbuddy-manager 一致），国际版保留 workbuddy-ai。
+        assert!(oauth_state_url(WbVariant::Cn).contains("platform=CLI"));
+        assert_eq!(WbVariant::Cn.oauth_platform(), "CLI");
+    }
+
+    #[test]
+    fn oauth_client_headers_match_official_plugin_origin_and_ua() {
+        let cn = oauth_client_headers(WbVariant::Cn, None);
+        assert_eq!(
+            cn.get("Origin").map(String::as_str),
+            Some("https://www.codebuddy.cn")
+        );
+        assert_eq!(
+            cn.get("Referer").map(String::as_str),
+            Some("https://www.codebuddy.cn/")
+        );
+        assert_eq!(
+            cn.get("User-Agent").map(String::as_str),
+            Some("WorkBuddy/5.13.4")
+        );
+        assert_eq!(cn.get("X-CodeBuddy-Request").map(String::as_str), Some("1"));
+        assert!(cn.get("User-Agent").unwrap().contains("WorkBuddy/"));
+        let with_tok = oauth_client_headers(WbVariant::Cn, Some("tok-1"));
+        assert_eq!(
+            with_tok.get("Authorization").map(String::as_str),
+            Some("Bearer tok-1")
         );
     }
 

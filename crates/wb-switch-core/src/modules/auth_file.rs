@@ -106,6 +106,7 @@ pub fn build_account_obj(acc: &Value) -> Value {
     setdefault(&mut obj, "uin", json!(""));
     setdefault(&mut obj, "phoneNumber", json!(""));
     setdefault(&mut obj, "lastLogin", json!(true));
+    setdefault(&mut obj, "logOutEnable", json!(false));
     setdefault(&mut obj, "pluginEnabled", json!(true));
     setdefault(
         &mut obj,
@@ -184,15 +185,10 @@ pub fn build_auth_obj(acc: &Value) -> Value {
     obj.insert("lastRefreshTime".to_string(), json!(now));
     obj.insert(
         "scope".to_string(),
-        acc.get("auth_raw")
-            .and_then(|r| r.get("scope"))
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or("openid profile offline_access")
-            .to_string()
-            .into(),
+        "openid profile offline_access".to_string().into(),
     );
-    obj.insert("notBeforePolicy".to_string(), json!(0));
+    // 不写 notBeforePolicy / sessionState（与 workbuddy-manager build_session 一致）：
+    // refresh 后 Keycloak session_state 可能变化，写入非官方来源的 sessionState 易触发客户端校验失败。
 
     // expiresAt 一律毫秒；expiresIn 按剩余秒数重算，不沿用 auth_raw 的旧值。
     let expires_at = acc
@@ -232,19 +228,6 @@ pub fn build_auth_obj(acc: &Value) -> Value {
         );
     } else {
         obj.insert("refreshExpiresIn".to_string(), json!(0));
-    }
-
-    // sessionState 必须对应当前 accessToken 的 session_state，绝不沿用 auth_raw 的旧会话 id。
-    if let Some(session_state) = jwt_claims(&at_secret)
-        .and_then(|claims| {
-            claims
-                .get("session_state")
-                .and_then(|v| v.as_str())
-                .map(str::to_string)
-        })
-        .filter(|s| !s.trim().is_empty())
-    {
-        obj.insert("sessionState".to_string(), Value::String(session_state));
     }
 
     Value::Object(obj)
@@ -333,7 +316,52 @@ pub fn write_account_to_auth_file(acc: &Value, variant: WbVariant) -> Result<(),
     if legacy != active {
         write_account_to_auth_file_at(acc, &legacy)?;
     }
+    sync_skeleton_account_snapshot(acc, variant);
     Ok(())
+}
+
+/// 同步首屏骨架缓存（workbuddy-manager `_update_snapshot` 同款，仅在该目录已存在时写）。
+/// 不更新会导致冷启动/重载瞬间先显示旧账号昵称，引发前端短暂读旧身份。
+fn sync_skeleton_account_snapshot(acc: &Value, variant: WbVariant) {
+    let dir = variant.data_root().join("storage").join("skeleton");
+    if !dir.is_dir() {
+        return;
+    }
+    let path = dir.join("account-snapshot.json");
+    let mut old_edition = json!("free");
+    let mut old_is_pro = json!(false);
+    if let Ok(text) = std::fs::read_to_string(&path) {
+        if let Ok(v) = serde_json::from_str::<Value>(&text) {
+            if let Some(p) = v.get("primary") {
+                if let Some(ed) = p.get("editionType") {
+                    old_edition = ed.clone();
+                }
+                if let Some(pro) = p.get("isPro") {
+                    old_is_pro = pro.clone();
+                }
+            }
+        }
+    }
+    let nickname = match acc.get("nickname").and_then(Value::as_str) {
+        Some(s) => Value::String(s.to_string()),
+        None => Value::String(String::new()),
+    };
+    let payload = json!({
+        "primary": {
+            "version": 1,
+            "uid": acc.get("uid").cloned().unwrap_or_else(|| json!("")),
+            "nickname": nickname,
+            "type": acc.get("type").and_then(Value::as_str).unwrap_or("personal"),
+            "editionType": old_edition,
+            "isPro": old_is_pro,
+            "savedAt": now_ms(),
+        }
+    });
+    if let Ok(content) = serde_json::to_string_pretty(&payload) {
+        if let Err(e) = atomic_write(&path, &content) {
+            eprintln!("[auth] 写入首屏骨架快照失败（忽略）: {e}");
+        }
+    }
 }
 
 fn write_account_to_auth_file_at(acc: &Value, path: &Path) -> Result<(), String> {
@@ -341,49 +369,19 @@ fn write_account_to_auth_file_at(acc: &Value, path: &Path) -> Result<(), String>
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
 
-    let existing = read_auth_file_at(path).unwrap_or_else(|| json!({}));
-    eprintln!(
-        "[auth] write_account: existing is_object={} allAccounts_len={}",
-        existing.is_object(),
-        existing
-            .get("allAccounts")
-            .and_then(|v| v.as_array())
-            .map(|a| a.len())
-            .unwrap_or(0)
-    );
-    let all_accounts = existing
-        .get("allAccounts")
-        .cloned()
-        .or_else(|| existing.get("accounts").cloned())
-        .filter(|v| v.is_array())
-        .unwrap_or_else(|| json!([]));
     let account_obj = build_account_obj(acc);
     let auth_obj = build_auth_obj(acc);
 
-    // 把目标账号并入 allAccounts（去重：按 uid 或 id）
-    let target_uid = get_str(acc, "uid").unwrap_or_default();
-    let mut all: Vec<Value> = all_accounts.as_array().cloned().unwrap_or_default();
-    all.retain(|a| {
-        let primary = a
-            .get("uid")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                a.get("id")
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.is_empty())
-            })
-            .unwrap_or("");
-        primary != target_uid
-    });
-    all.push(account_obj.clone());
-    eprintln!("[auth] write_account: merged allAccounts len={}", all.len());
+    // 对齐 workbuddy-manager build_session 与官方单会话结构：accounts / allAccounts 只放目标
+    // 账号一个对象。旧实现把历史账号残留合并进去，会出现多个 lastLogin=true 的档案并存，
+    // 干扰官方客户端的会话归属与权限上下文判定。
+    let single_list = vec![account_obj.clone()];
 
     let session = json!({
         "account": &account_obj,
         "auth": &auth_obj,
-        "accounts": &all,
-        "allAccounts": &all,
+        "accounts": &single_list,
+        "allAccounts": &single_list,
     });
     let content = serde_json::to_string_pretty(&session).map_err(|e| e.to_string())?;
     if let Err(e) = atomic_write(path, &content) {
@@ -619,6 +617,40 @@ mod tests {
     }
 
     #[test]
+    fn write_account_replaces_mixed_accounts_with_single_target_session() {
+        let dir = TempAuthDir::new();
+        let path = dir.auth_path(WbVariant::Cn);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            r#"{
+                "account": {"uid": "old", "lastLogin": true},
+                "auth": {"accessToken": "old-at"},
+                "accounts": [{"uid": "old", "lastLogin": true}],
+                "allAccounts": [{"uid": "old", "lastLogin": true}, {"uid": "other", "lastLogin": true}],
+                "sessionState": "should-not-exist"
+            }"#,
+        )
+        .unwrap();
+        let account = json!({
+            "uid": "target",
+            "nickname": "目标",
+            "access_token": "new-at",
+            "refresh_token": "new-rt",
+            "domain": "www.codebuddy.cn"
+        });
+        write_account_to_auth_file_at(&account, &path).unwrap();
+        let written = read_auth_file_at(&path).unwrap();
+        assert_eq!(written["account"]["uid"], "target");
+        assert_eq!(written["accounts"].as_array().unwrap().len(), 1);
+        assert_eq!(written["allAccounts"].as_array().unwrap().len(), 1);
+        assert_eq!(written["allAccounts"][0]["uid"], "target");
+        assert_eq!(written["allAccounts"][0]["lastLogin"], true);
+        assert!(written.get("sessionState").is_none());
+        assert!(written["auth"].get("sessionState").is_none());
+    }
+
+    #[test]
     fn failed_auth_write_preserves_logout_marker() {
         let dir = TempAuthDir::new();
         let path = dir.auth_path(WbVariant::Cn);
@@ -803,8 +835,10 @@ mod tests {
             }
         });
         let built = build_auth_obj(&acc);
-        assert_eq!(built["sessionState"], "NEW_SESSION");
+        assert!(built.get("sessionState").is_none());
         assert!(built.get("session_state").is_none());
+        assert!(built.get("notBeforePolicy").is_none());
+        assert_eq!(built["scope"], "openid profile offline_access");
         assert!(built["expiresIn"].as_i64().unwrap() > 90_000);
         assert!(built["refreshExpiresIn"].as_i64().unwrap() > 190_000);
         assert_eq!(built["refreshExpiresAt"], (now_sec + 200_000) * 1000);

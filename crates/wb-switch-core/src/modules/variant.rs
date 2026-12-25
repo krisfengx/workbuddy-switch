@@ -8,7 +8,7 @@ use serde_json::Value;
 use std::path::{Path, PathBuf};
 
 use crate::modules::config::{
-    home_dir, CHECKIN_API_PREFIX, WORKBUDDY_API_ENDPOINT, WORKBUDDY_API_PREFIX, WORKBUDDY_PLATFORM,
+    home_dir, CHECKIN_API_PREFIX, WORKBUDDY_API_ENDPOINT, WORKBUDDY_API_PREFIX,
 };
 
 /// 国际版 API 基址。
@@ -185,9 +185,13 @@ impl WbVariant {
     }
 
     /// OAuth `platform` 参数。
+    ///
+    /// 国内版用 `CLI`（插件/CLI 登录通道，`authUrl` 落在 `codebuddy.cn/login?platform=CLI`），
+    /// 与 `workbuddy-manager` 实测长期不掉线的登录来源一致；旧的 `workbuddy` 会跳到
+    /// `www.workbuddy.cn` 网页版登录页，签出的会话在桌面客户端易出现分钟级失效。
     pub fn oauth_platform(self) -> &'static str {
         match self {
-            Self::Cn => WORKBUDDY_PLATFORM,
+            Self::Cn => "CLI",
             Self::Ai => AI_OAUTH_PLATFORM,
         }
     }
@@ -577,7 +581,7 @@ mod tests {
         assert_eq!(WbVariant::Ai.api_endpoint(), "https://www.workbuddy.ai");
         assert_eq!(WbVariant::Cn.api_prefix(), "/v2/plugin");
         assert_eq!(WbVariant::Ai.api_prefix(), "/v2/plugin");
-        assert_eq!(WbVariant::Cn.oauth_platform(), "workbuddy");
+        assert_eq!(WbVariant::Cn.oauth_platform(), "CLI");
         assert_eq!(WbVariant::Ai.oauth_platform(), "workbuddy-ai");
 
         assert_eq!(

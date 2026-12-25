@@ -15,6 +15,7 @@ import {
 } from "@/components/ui/dialog";
 import { DialogAutoHeight } from "@/components/ui/dialog-auto-height";
 import { Skeleton } from "@/components/ui/skeleton";
+import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { SessionSyncSection, type SessionLinksMeta } from "@/components/session-sync-section";
 import { SessionTreeList } from "@/components/session-tree";
@@ -95,6 +96,7 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
   const [tab, setTab] = useState<"links" | "copy">("links");
   /** 关联会话区块上报的状态：tab 徽标与常驻提示用。 */
   const [linksMeta, setLinksMeta] = useState<SessionLinksMeta | null>(null);
+  const [hotSwitch, setHotSwitch] = useState(true);
 
   const variant = accountVariant(account);
   const accountId = account?.id;
@@ -186,12 +188,14 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
     setError("");
     const requestedCopy = selected.size > 0;
     const requestedSync = syncSelections.length > 0;
+    const useHotSwitch = hotSwitch && selected.size === 0 && requestedSync === false;
     try {
       const res = await api.switchAccount({
         accountId: account.id,
-        copySessionIds: requestedCopy ? [...selected] : undefined,
+        restart: !useHotSwitch,
+        copySessionIds: !useHotSwitch && requestedCopy ? [...selected] : undefined,
         // 勾选绑定预览凭据；执行前后端会重新校验，版本变化则跳过该项。
-        syncSelections: requestedSync ? syncSelections : undefined,
+        syncSelections: !useHotSwitch && requestedSync ? syncSelections : undefined,
       });
       const nickname = displayName(account);
       const parts: string[] = [];
@@ -211,8 +215,12 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
       if (syncErrors.length > 0) parts.push(`会话同步失败 ${syncErrors.length} 个`);
       if (res.backup) parts.push(`备份: ${res.backup}`);
       // 成功清理：临时备份已回收，不再展示可还原路径；待清理项单独提示，不写进成功文案。
+      const defaultDesc =
+        res.restarted === false
+          ? `已写入「${nickname}」登录态（未重启客户端，热切换生效）；如窗口未自动刷新，请手动重启一次 WorkBuddy。`
+          : `${variantAppName(accountVariant(account))} 已重启为目标账号。`;
       toast.success(`已切换至「${nickname}」`, {
-        description: parts.length ? parts.join("；") : `${variantAppName(accountVariant(account))} 已重启为目标账号。`,
+        description: parts.length ? parts.join("；") : defaultDesc,
       });
       // 复制失败或被后端跳过时必须显式提示，不能静默当成成功。
       if (copyReport?.error) {
@@ -375,16 +383,19 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
         : syncCount > 0
           ? `将同步 ${syncCount} 个关联会话`
           : "本次仅切换账号";
+  const canHotSwitch = copyCount === 0 && syncCount === 0;
   const summarySub =
     overwriteCount > 0
       ? `其中 ${overwriteCount} 个会替换目标账号的完整内容`
-      : copyCount === 0 && syncCount === 0
-        ? "未选择复制或同步会话"
-        : copyCount === 0
-          ? "未选择复制会话"
-          : syncCount === 0
-            ? "未选择同步会话"
-            : null;
+      : canHotSwitch && hotSwitch
+        ? "热切换：不重启客户端，仅写入登录态"
+        : copyCount === 0 && syncCount === 0
+          ? "未选择复制或同步会话"
+          : copyCount === 0
+            ? "未选择复制会话"
+            : syncCount === 0
+              ? "未选择同步会话"
+              : null;
   const needsPermission = error.includes("无权限");
   const sessionsEmpty = !loadingSessions && sessions.length === 0;
   const copyHint = loadingSessions
@@ -593,6 +604,23 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
           ) : (
             <div className="min-h-0 space-y-2 overflow-y-auto">{copyTabContent}</div>
           )}
+
+          <div className="flex shrink-0 items-center justify-between gap-3 rounded-md border bg-muted/25 px-3 py-2.5">
+            <div className="min-w-0 space-y-0.5">
+              <div className="text-xs font-medium">热切换（不重启官方客户端）</div>
+              <div className="text-xs text-muted-foreground">
+                {canHotSwitch
+                  ? "直接写入登录态并清理退出标记，由客户端自动重载；勾选复制/同步会话时自动改为重启模式。"
+                  : "当前已选择会话复制/同步，需要先关闭客户端写入会话，因此本次将重启。"}
+              </div>
+            </div>
+            <Switch
+              checked={canHotSwitch && hotSwitch}
+              onCheckedChange={setHotSwitch}
+              disabled={!canHotSwitch || busy}
+              aria-label="热切换不重启客户端"
+            />
+          </div>
         </div>
 
         <DialogFooter className="shrink-0 sm:justify-between">

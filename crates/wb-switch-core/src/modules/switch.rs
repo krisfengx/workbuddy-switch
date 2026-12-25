@@ -290,6 +290,8 @@ pub fn switch_account(
         "ok": true,
         "account": account::account_display_name(&acc),
         "variant": variant.as_str(),
+        "restarted": restart,
+        "hotSwitched": !restart,
         "backup": backup.map(|p| p.to_string_lossy().to_string()),
     });
     if let Some(c) = copy_report {
