@@ -120,71 +120,205 @@ pub fn build_account_obj(acc: &Value) -> Value {
     Value::Object(obj)
 }
 
-/// 从账号库记录构造官方 auth 字段。对照 server.py `build_auth_obj`。
+/// 解析明文 JWT 的 payload claims（仅本地 base64url 解码，不验签、不发请求）。
+fn jwt_claims(token: &Value) -> Option<Map<String, Value>> {
+    let raw = token.as_str()?.trim();
+    let mut parts = raw.split('.');
+    let _header = parts.next()?;
+    let payload = parts.next()?;
+    if payload.is_empty() {
+        return None;
+    }
+    use base64::Engine as _;
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload)
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(payload))
+        .ok()?;
+    serde_json::from_slice::<Value>(&bytes)
+        .ok()?
+        .as_object()
+        .cloned()
+}
+
+fn epoch_ms_to_sec_ts(v: i64) -> i64 {
+    // 兼容历史数据中秒级时间戳（小于 10^11 视为秒）。
+    if v > 0 && v < 100_000_000_000 {
+        v * 1000
+    } else {
+        v
+    }
+}
+
+fn jwt_exp_ms(token: &Value) -> Option<i64> {
+    jwt_claims(token)?
+        .get("exp")?
+        .as_i64()
+        .map(|sec| sec * 1000)
+}
+
+/// 从账号库记录构造官方 auth 字段。
+///
+/// 干净构造，不从 `auth_raw` 克隆旧字段：账号刷新后 `refresh_token` / `session_state`
+/// 已轮换，而 `auth_raw` 仍是初次入库时的旧响应，把旧 `sessionState`、旧 `expiresIn` /
+/// `refreshExpiresIn` 写进 `.info` 会让官方客户端带着不一致的会话元数据请求而被网关判 401。
+/// （对齐 workbuddy-manager 的 `build_session`：只写官方客户端需要的确定字段，时间一律重算。）
 pub fn build_auth_obj(acc: &Value) -> Value {
     let mut obj: Map<String, Value> = Map::new();
-    let raw = acc.get("auth_raw");
-    if let Some(Value::Object(m)) = raw {
-        let inner = match m.get("auth") {
-            Some(Value::Object(im)) => im.clone(),
-            _ => m.clone(),
-        };
-        obj.extend(inner);
-    }
+    let at_secret = secret_value(acc, "access_token").unwrap_or_else(|| json!(""));
+    let rt_secret = secret_value(acc, "refresh_token").unwrap_or_else(|| json!(""));
     let token_type = acc
         .get("token_type")
         .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
         .unwrap_or("Bearer")
         .to_string();
-    let expires_at = acc.get("expiresAt").and_then(|v| v.as_i64());
     let now = now_ms();
 
-    // token 可能是明文字符串或 WorkBuddy 5.6 加密信封：信封必须原样写回，
-    // 由 WorkBuddy 读取时自行解密（同一 keyblob）。降级为空串会静默毁掉登录态。
-    obj.insert(
-        "accessToken".to_string(),
-        secret_value(acc, "access_token").unwrap_or_else(|| json!("")),
-    );
-    obj.insert(
-        "refreshToken".to_string(),
-        secret_value(acc, "refresh_token").unwrap_or_else(|| json!("")),
-    );
+    obj.insert("accessToken".to_string(), at_secret.clone());
+    obj.insert("refreshToken".to_string(), rt_secret.clone());
     obj.insert("tokenType".to_string(), token_type.into());
     obj.insert(
         "domain".to_string(),
         get_str(acc, "domain").unwrap_or_default().into(),
     );
     obj.insert("lastRefreshTime".to_string(), json!(now));
-    setdefault(
-        &mut obj,
-        "scope",
-        json!("openid profile offline_access email"),
+    obj.insert(
+        "scope".to_string(),
+        acc.get("auth_raw")
+            .and_then(|r| r.get("scope"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("openid profile offline_access")
+            .to_string()
+            .into(),
     );
+    obj.insert("notBeforePolicy".to_string(), json!(0));
 
+    // expiresAt 一律毫秒；expiresIn 按剩余秒数重算，不沿用 auth_raw 的旧值。
+    let expires_at = acc
+        .get("expiresAt")
+        .and_then(|v| v.as_i64())
+        .map(epoch_ms_to_sec_ts)
+        .or_else(|| jwt_exp_ms(&at_secret));
     if let Some(expires_at) = expires_at {
         obj.insert("expiresAt".to_string(), json!(expires_at));
         obj.insert(
             "expiresIn".to_string(),
             json!(((expires_at - now) / 1000).max(0)),
         );
-        let refresh_exp = raw
-            .and_then(|r| r.get("refreshExpiresAt"))
-            .and_then(|v| v.as_i64())
-            .unwrap_or(expires_at);
-        if !obj.contains_key("refreshExpiresAt") {
-            obj.insert("refreshExpiresAt".to_string(), json!(refresh_exp));
-        }
+    } else {
+        obj.insert("expiresIn".to_string(), json!(0));
+    }
+
+    // refreshExpiresAt 优先取账号自身的 refreshExpiresAt（refresh.rs 每次刷新都会更新），
+    // 其次解析 refreshToken JWT 的 exp；只有都缺失才回退到 expiresAt。
+    // 历史实现错把 refresh_exp 回退到 expires_at，导致 refreshExpiresIn 只剩不到一个月。
+    let refresh_exp = acc
+        .get("refreshExpiresAt")
+        .and_then(|v| v.as_i64())
+        .or_else(|| {
+            acc.get("auth_raw")
+                .and_then(|r| r.get("refreshExpiresAt"))
+                .and_then(|v| v.as_i64())
+        })
+        .map(epoch_ms_to_sec_ts)
+        .or_else(|| jwt_exp_ms(&rt_secret))
+        .or(expires_at);
+    if let Some(refresh_exp) = refresh_exp {
+        obj.insert("refreshExpiresAt".to_string(), json!(refresh_exp));
         obj.insert(
             "refreshExpiresIn".to_string(),
             json!(((refresh_exp - now) / 1000).max(0)),
         );
     } else {
-        setdefault(&mut obj, "expiresIn", json!(0));
-        setdefault(&mut obj, "refreshExpiresIn", json!(0));
+        obj.insert("refreshExpiresIn".to_string(), json!(0));
     }
-    setdefault(&mut obj, "notBeforePolicy", json!(0));
-    setdefault(&mut obj, "sessionState", json!(""));
+
+    // sessionState 必须对应当前 accessToken 的 session_state，绝不沿用 auth_raw 的旧会话 id。
+    if let Some(session_state) = jwt_claims(&at_secret)
+        .and_then(|claims| {
+            claims
+                .get("session_state")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+        })
+        .filter(|s| !s.trim().is_empty())
+    {
+        obj.insert("sessionState".to_string(), Value::String(session_state));
+    }
+
     Value::Object(obj)
+}
+
+/// 保活/手动刷新成功后，若该账号正是官方客户端当前登录的账号，把新 token 同步写回 `.info`。
+///
+/// 为什么必须同步：refresh_token 是一次性轮换的。Switch 在后台把 R1 刷成 R2 后，若官方
+/// WorkBuddy 仍持有内存里的 R1，它下一次用 R1 刷新就会被服务端判重放而吊销整条会话（12153），
+/// 甚至触发官方客户端自动登出并注销服务端会话。
+/// WorkBuddy 5.x 对 `.info` 有 fs.watch（`Auth storage changed externally; reconciling`），
+/// 原子替换写回后官方客户端会自动重载新会话，不需要重启进程。
+///
+/// 安全边界：
+/// - 只更新 `.info` 当前 `uid` 与刷新账号 `uid` 一致的文件；
+/// - 存在 `.logged-out` 退出标记时跳过（不违背用户的主动登出）；
+/// - 任何失败只打日志、不阻断刷新结果落盘。
+pub fn sync_refreshed_tokens_to_auth_file(acc: &Value, variant: WbVariant) {
+    let active = active_auth_file_path(variant);
+    let legacy = auth_file_path(variant);
+    let mut candidates = vec![active];
+    if legacy != candidates[0] {
+        candidates.push(legacy);
+    }
+    for path in candidates {
+        if sync_refreshed_to_path(acc, &path) {
+            eprintln!(
+                "[auth] 已将刷新后的 token 同步到官方登录态文件: {}",
+                path.display()
+            );
+        }
+    }
+}
+
+/// 单路径同步（返回是否写入）；独立出来便于单测在临时文件上验证 uid 门禁与退出标记保护。
+fn sync_refreshed_to_path(acc: &Value, path: &Path) -> bool {
+    let plain_non_empty = |key: &str| {
+        acc.get(key)
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+    };
+    if !plain_non_empty("refresh_token") || !plain_non_empty("access_token") {
+        return false;
+    }
+    let Some(uid) = get_str(acc, "uid") else {
+        return false;
+    };
+    if !path.is_file() || logout_marker_path(path).exists() {
+        return false;
+    }
+    let Some(existing) = read_auth_file_at(path) else {
+        return false;
+    };
+    let file_uid = get_str(&existing, "uid")
+        .or_else(|| existing.get("account").and_then(|a| get_str(a, "uid")));
+    if file_uid.as_deref() != Some(uid.as_str()) {
+        return false;
+    }
+    let mut next = existing;
+    next["auth"] = build_auth_obj(acc);
+    let content = match serde_json::to_string_pretty(&next) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("[auth] 序列化同步登录态失败: {e}");
+            return false;
+        }
+    };
+    match atomic_write(path, &content) {
+        Ok(()) => true,
+        Err(e) => {
+            eprintln!("[auth] 同步 token 到 {} 失败: {e}", path.display());
+            false
+        }
+    }
 }
 
 /// 把账号写入官方认证文件（原子写 + 写后校验）。对照 server.py `write_account_to_auth_file`。
@@ -640,6 +774,82 @@ mod tests {
             crate::modules::account::variant_of(&account),
             WbVariant::Ai,
             "导入账号自带档位，无需依赖域名兜底"
+        );
+    }
+
+    fn fake_jwt(claims: serde_json::Value) -> String {
+        use base64::Engine as _;
+        let header = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b"{\"alg\":\"none\"}");
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims.to_string());
+        format!("{header}.{payload}.sig")
+    }
+
+    #[test]
+    fn build_auth_obj_does_not_leak_stale_session_or_expiry_from_auth_raw() {
+        let now_sec = now_ms() / 1000;
+        let at = fake_jwt(json!({"exp": now_sec + 100_000, "session_state": "NEW_SESSION"}));
+        let rt = fake_jwt(json!({"exp": now_sec + 200_000, "typ": "Offline"}));
+        let acc = json!({
+            "uid": "u1",
+            "access_token": at,
+            "refresh_token": rt,
+            "expiresAt": (now_sec + 100_000) * 1000,
+            "refreshExpiresAt": (now_sec + 200_000) * 1000,
+            // auth_raw 里故意塞入旧会话 id、旧剩余秒数，验证不会被带进去
+            "auth_raw": {
+                "sessionState": "OLD_SESSION_SHOULD_BE_IGNORED",
+                "expiresIn": 5,
+                "refreshExpiresIn": 9,
+            }
+        });
+        let built = build_auth_obj(&acc);
+        assert_eq!(built["sessionState"], "NEW_SESSION");
+        assert!(built.get("session_state").is_none());
+        assert!(built["expiresIn"].as_i64().unwrap() > 90_000);
+        assert!(built["refreshExpiresIn"].as_i64().unwrap() > 190_000);
+        assert_eq!(built["refreshExpiresAt"], (now_sec + 200_000) * 1000);
+        assert_eq!(built["accessToken"], at);
+    }
+
+    #[test]
+    fn sync_refreshed_to_path_only_updates_matching_active_uid_without_marker() {
+        let dir = TempAuthDir::new();
+        let path = dir.auth_path(WbVariant::Cn);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            serde_json::to_string_pretty(&json!({
+                "account": {"uid": "u-active", "nickname": "active"},
+                "auth": {"accessToken": "OLD_AT", "refreshToken": "OLD_RT"},
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // 1. 非当前登录账号：不动 .info
+        assert!(!sync_refreshed_to_path(
+            &json!({"uid": "u-other", "access_token": "A", "refresh_token": "R"}),
+            &path
+        ));
+        // 2. 当前登录账号：写入新 token，保留 account 原字段
+        assert!(sync_refreshed_to_path(
+            &json!({"uid": "u-active", "access_token": "NEW_AT", "refresh_token": "NEW_RT", "expiresAt": now_ms() + 100000}),
+            &path
+        ));
+        let written = read_auth_file_at(&path).unwrap();
+        assert_eq!(written["auth"]["accessToken"], "NEW_AT");
+        assert_eq!(written["auth"]["refreshToken"], "NEW_RT");
+        assert_eq!(written["account"]["nickname"], "active");
+
+        // 3. 存在退出标记（用户主动登出）：即使账号相同也不复活
+        std::fs::write(logout_marker_path(&path), "marker").unwrap();
+        assert!(!sync_refreshed_to_path(
+            &json!({"uid": "u-active", "access_token": "A2", "refresh_token": "R2"}),
+            &path
+        ));
+        assert_eq!(
+            read_auth_file_at(&path).unwrap()["auth"]["accessToken"],
+            "NEW_AT"
         );
     }
 }

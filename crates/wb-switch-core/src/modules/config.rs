@@ -294,7 +294,7 @@ fn checkin_config_with_enabled(enabled: bool) -> Value {
         "checkin_end": "",
         "start_hour": 6,
         "end_hour": 12,
-        "keepalive_days": 0,
+        "keepalive_days": 3,
         "lazy_refresh_hours": 24,
     })
 }

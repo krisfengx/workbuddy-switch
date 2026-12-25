@@ -41,7 +41,7 @@ fn load_accounts_from_path(path: &Path) -> Vec<Value> {
     vec![]
 }
 
-fn save_accounts_to_path(path: &Path, accounts: &[Value]) -> std::io::Result<()> {
+pub(crate) fn save_accounts_to_path(path: &Path, accounts: &[Value]) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
