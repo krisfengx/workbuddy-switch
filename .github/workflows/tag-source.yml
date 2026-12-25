@@ -1,0 +1,194 @@
+name: Create source tag
+
+# 手动触发：把一份源码快照打成 git tag —— 只推 tag，不创建分支，也不创建 Release。
+#
+# 三种源码来源：
+#   ref  : 仓库里某个分支 / tag / commit 的完整源码
+#   url  : 任意可下载的 .zip / .tar.gz 源码包（如 GitHub archive 链接）
+#   path : 仓库某个 ref 里已存在的压缩包（可先把本地 zip 用网页上传到临时分支）
+#
+# 注意：GitHub 的 workflow_dispatch 表单不支持「上传文件」输入（只能是字符串），
+# 所以想用本地 zip 时：先在网页把 zip 上传到临时分支（Add file → Upload files），
+# 然后本工作流选 source=ref、ref=临时分支、path=压缩包路径即可。
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "要创建的 tag 名（例如 upstream-v0.1.62）"
+        required: true
+        type: string
+      source:
+        description: "源码来源：ref=仓库引用；url=下载压缩包"
+        required: true
+        default: ref
+        type: choice
+        options:
+          - ref
+          - url
+      ref:
+        description: "source=ref 时的仓库引用（分支/tag/commit），或 path 所在的引用"
+        required: false
+        default: main
+        type: string
+      url:
+        description: "source=url 时的压缩包直链（.zip / .tar.gz）"
+        required: false
+        default: ""
+        type: string
+      path:
+        description: "可选：ref 里的压缩包路径（如 uploads/source.zip）；填写后优先于 ref/url 的整树快照"
+        required: false
+        default: ""
+        type: string
+      message:
+        description: "附注 tag 的说明（留空使用默认说明）"
+        required: false
+        default: ""
+        type: string
+      strip_workflows:
+        description: "从快照中移除 .github/workflows（避免快照自带的工作流在推 tag 时被触发）"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: create-source-tag-${{ inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  tag:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Validate inputs
+        env:
+          TAG: ${{ inputs.tag }}
+          SOURCE: ${{ inputs.source }}
+          REF: ${{ inputs.ref }}
+          URL: ${{ inputs.url }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TAG" ]; then echo "error: tag is required" >&2; exit 1; fi
+          if ! git check-ref-format "refs/tags/$TAG"; then
+            echo "error: invalid tag name: $TAG" >&2
+            exit 1
+          fi
+          if [ "$SOURCE" = "url" ] && [ -z "$URL" ]; then
+            echo "error: source=url 时必须填写 url" >&2
+            exit 1
+          fi
+          if [ "$SOURCE" = "ref" ] && [ -z "$REF" ]; then
+            echo "error: source=ref 时必须填写 ref" >&2
+            exit 1
+          fi
+          if git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null 2>&1; then
+            echo "error: tag $TAG already exists on origin" >&2
+            exit 1
+          fi
+          echo "tag=$TAG source=$SOURCE ref=$REF path=${{ inputs.path }}"
+
+      - name: Build snapshot and push tag only
+        env:
+          TAG: ${{ inputs.tag }}
+          SOURCE: ${{ inputs.source }}
+          REF: ${{ inputs.ref }}
+          URL: ${{ inputs.url }}
+          SRC_PATH: ${{ inputs.path }}
+          MESSAGE: ${{ inputs.message }}
+          STRIP_WORKFLOWS: ${{ inputs.strip_workflows }}
+        run: |
+          set -euo pipefail
+          ARCHIVE=/tmp/source-archive
+          if [ -n "$SRC_PATH" ]; then
+            echo "resolving $SRC_PATH from $REF"
+            git fetch --no-tags origin "$REF"
+            git show "FETCH_HEAD:$SRC_PATH" > "$ARCHIVE"
+          elif [ "$SOURCE" = "url" ]; then
+            echo "downloading $URL"
+            curl -fsSL --retry 3 --retry-delay 2 "$URL" -o "$ARCHIVE"
+          else
+            echo "archiving $REF from repo"
+            git fetch --no-tags origin "$REF"
+            git archive --format=zip "FETCH_HEAD" -o "$ARCHIVE"
+          fi
+          test -s "$ARCHIVE"
+
+          # 建一个本地孤儿提交承载快照（之后只推 tag，不推分支）
+          git checkout --orphan "source-snapshot-${GITHUB_RUN_ID}"
+          git rm -rfq . || true
+          git clean -fdxq
+
+          python3 - "$ARCHIVE" "$STRIP_WORKFLOWS" <<'PY'
+          import pathlib, shutil, sys, tarfile, tempfile, zipfile
+
+          archive, strip = sys.argv[1], sys.argv[2].lower() == "true"
+          root = pathlib.Path.cwd()
+          with open(archive, "rb") as f:
+              head = f.read(512)
+          tmp = pathlib.Path(tempfile.mkdtemp(prefix="snapshot-"))
+          tmp_resolved = str(tmp.resolve())
+
+          if head[:2] == b"PK":
+              with zipfile.ZipFile(archive) as z:
+                  for info in z.infolist():
+                      target = str((tmp / info.filename).resolve())
+                      if not target.startswith(tmp_resolved):
+                          raise SystemExit(f"unsafe path in zip: {info.filename}")
+                  z.extractall(tmp)
+          elif head[:2] == b"\x1f\x8b" or head[257:262] == b"ustar":
+              with tarfile.open(archive, "r:*") as t:
+                  for member in t.getmembers():
+                      target = str((tmp / member.name).resolve())
+                      if not target.startswith(tmp_resolved):
+                          raise SystemExit(f"unsafe path in tar: {member.name}")
+                  t.extractall(tmp)
+          else:
+              raise SystemExit("unsupported archive format (need .zip or .tar.gz)")
+
+          entries = [p for p in tmp.iterdir() if p.name != ".git"]
+          src_root = entries[0] if len(entries) == 1 and entries[0].is_dir() else tmp
+
+          if strip:
+              workflows = src_root / ".github" / "workflows"
+              if workflows.is_dir():
+                  shutil.rmtree(workflows)
+
+          for item in src_root.iterdir():
+              if item.name == ".git":
+                  continue
+              dest = root / item.name
+              if item.is_dir():
+                  shutil.copytree(item, dest, dirs_exist_ok=True)
+              else:
+                  shutil.copy2(item, dest)
+
+          count = sum(1 for p in root.rglob("*") if p.is_file() and ".git" not in p.parts)
+          print(f"snapshot files: {count}")
+          PY
+
+          git add -A
+          if git diff --cached --quiet; then
+            echo "error: snapshot is empty" >&2
+            exit 1
+          fi
+          git -c user.name="github-actions[bot]" \
+              -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+              commit -q -m "Source snapshot for $TAG"
+          TAG_MSG="${MESSAGE:-Source snapshot $TAG}"
+          git tag -a "$TAG" -m "$TAG_MSG"
+          # 关键：只推 tag ref，不推任何分支
+          git push origin "refs/tags/$TAG"
+
+          {
+            echo "### 已创建 tag：\`$TAG\`"
+            echo ""
+            echo "- 源码下载：${{ github.server_url }}/${{ github.repository }}/archive/refs/tags/$TAG.zip"
+            echo "- 在线浏览：${{ github.server_url }}/${{ github.repository }}/tree/$TAG"
+            echo "- 未创建任何分支，也未创建 Release。"
+          } >> "$GITHUB_STEP_SUMMARY"
