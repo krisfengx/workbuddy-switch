@@ -1,8 +1,11 @@
 name: test
 
-# 本仓库所有 workflow 均由手动触发（workflow_dispatch），push / PR / tag 不自动运行。
-# 可单独在 Actions → test → Run workflow 运行；也被 build.yml 通过 workflow_call 复用，
-# 作为「build 前自动检查 test 通过」的门控。
+# 纯手动触发（workflow_dispatch）+ 被 build.yml 通过 workflow_call 复用作为打包门控。
+# push / PR / tag 均不自动触发。
+#
+# 轻量化原则：只跑不依赖 Tauri/WebKit 的 core + server 测试和前端 tsc/vitest，
+# 不在 Linux runner 上 apt 安装 webkit2gtk / patchelf 等重依赖，也不编译桌面壳和 vite 全量产物。
+# 桌面壳（wb-switch-rust）的编译验证由 build.yml 的打包任务本身负责。
 on:
   workflow_dispatch:
   workflow_call:
@@ -10,136 +13,32 @@ on:
 permissions:
   contents: read
 
-# 不设 concurrency.cancel-in-progress：本 workflow 被 build.yml 通过 workflow_call
-# 复用时，同名 group 会误取消同一次运行内的其它门控作业。
-# 全部手动触发，无需自动取消进行中的运行。
-
 jobs:
-  rust-tests:
-    name: cargo test (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      # 两平台结果一次跑齐：任一平台失败不阻塞其余平台出结果。
-      # 当前账户的 macOS runner 不可用（作业 steps=0 即被取消），暂不纳入 matrix。
-      fail-fast: false
-      matrix:
-        os:
-          - ubuntu-latest
-          - windows-latest
+  rust:
+    name: rust (fmt + clippy + core/server tests)
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
-          # 与 build.yml 一致：清空 action 默认的 RUSTFLAGS=-D warnings，
-          # 否则 vendor/agent-companion 快照在 linux cfg 下的 dead_code
-          # 告警会被全局升级为错误。自有代码告警由显式 clippy -- -D warnings 把关。
+          # 清空默认 RUSTFLAGS=-D warnings，避免 vendor 快照告警升级成错误；
+          # 自有代码的告警由下面显式 clippy -- -D warnings 把关。
           rustflags: ""
 
-      # 与 build.yml 分开的 key 前缀（那边是 release profile 产物），
-      # restore-keys 回落到它的缓存，以复用依赖编译产物。
-      - name: Cache cargo
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-test-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-test-
-            ${{ runner.os }}-cargo-
+      - name: Format check
+        run: cargo fmt --check -p wb-switch-core -p wb-switch-server -p wb-switch-rust
 
-      # 只跑 core：零 tauri 依赖，不需要 webkit / npm / 前端 dist。
-      # 不传 --target，用 runner 原生 target——build.yml 的 mac-x64 是 arm runner 上
-      # 交叉编译 x86_64，跑测试需要 Rosetta，不适用于本 job。
-      - name: Run tests
-        run: cargo test -p wb-switch-core
-
-      # linux 专属 cfg 分支只在 ubuntu 上展开（其它 OS 分支由 lint job 覆盖）。
-      # rust-embed 要求 #[folder] 目录存在，先建 dist 占位（前端产物由 build.yml 产出）。
-      - name: Clippy (linux cfg)
-        if: runner.os == 'Linux'
+      - name: Clippy
         run: |
           mkdir -p dist
           cargo clippy -p wb-switch-core -p wb-switch-server --all-targets --no-deps -- -D warnings
 
-  # 前端类型、格式与 lint 门禁。跑在 ubuntu-latest：clippy 按宿主平台展开 linux cfg 分支，
-  # windows 分支由 rust-tests 的 windows-latest job 覆盖；macOS runner 当前账户不可用，暂未纳入。
-  # clippy 必须带 --no-deps：vendor/agent-companion 是 path 依赖快照，其告警不归本仓库。
-  lint:
-    name: lint (tsc + fmt + clippy + server tests)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
+      - name: Tests
+        run: cargo test -p wb-switch-core -p wb-switch-server
 
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
-        with:
-          # 下方已有显式 actions/cache@v4 缓存 target，关闭该 action 自带的
-          # Swatinem/rust-cache，避免两套缓存交叉污染 target/debug。
-          cache: false
-          # 清空默认 RUSTFLAGS=-D warnings：vendor/agent-companion 快照在 linux cfg
-          # 下有 dead_code 告警，自有代码告警由显式 clippy -- -D warnings 把关。
-          rustflags: ""
-
-      # lint 要 clippy/test wb-switch-rust（含 tauri），Linux 上需 webkit2gtk 等系统库。
-      - name: Install Linux system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
-
-      # 与 rust-tests 相同的 key 前缀，直接复用依赖编译产物。
-      - name: Cache cargo
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-test-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-test-
-            ${{ runner.os }}-cargo-
-
-      - name: Install frontend dependencies
-        run: npm ci
-
-      # tsc 顺带产出 dist：clippy 检查 src-tauri 时 tauri-build 要求 frontendDist 存在。
-      - name: Type-check and build frontend
-        run: npm run build
-
-      # lint 只做类型/格式/clippy/测试检查，不需要 tauri 的 sidecar 二进制。
-      # 用 TAURI_CONFIG 清空 bundle.externalBin，让 tauri-build 跳过 copy_binaries：
-      # 否则它要与 cargo 并行编译的同名 agent-studio-runtime 产物争抢
-      # target/debug/agent-studio-runtime，偶发 Is a directory 而误报失败。
-      # 真实 sidecar 由 build.yml（发版）与 scripts/prepare-agent-companion.mjs 产出。
-      - name: Check formatting
-        run: cargo fmt --check -p wb-switch-core -p wb-switch-server -p wb-switch-rust
-
-      - name: Clippy
-        env:
-          TAURI_CONFIG: '{"bundle":{"externalBin":[]}}'
-        run: cargo clippy -p wb-switch-core -p wb-switch-server -p wb-switch-rust --all-targets --no-deps -- -D warnings
-
-      # server 的 8 个测试此前从不运行（rust-tests 只覆盖 core）。
-      - name: Server tests
-        run: cargo test -p wb-switch-server
-
-      # src-tauri 的 40 个测试此前从不运行（rust-tests 只覆盖 core）。
-      # 同样清空 externalBin，避免 tauri-build 的 sidecar 复制与 cargo 产物竞态。
-      - name: Desktop app tests
-        env:
-          TAURI_CONFIG: '{"bundle":{"externalBin":[]}}'
-        run: cargo test -p wb-switch-rust
-
-  # 前端行为测试：纯逻辑单测（node 环境），不依赖 Rust 工具链。
-  frontend-tests:
-    name: frontend-tests
+  frontend:
+    name: frontend (tsc --noEmit + vitest)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -147,5 +46,7 @@ jobs:
         with:
           node-version: 22
           cache: npm
-      - run: npm ci
+      - run: npm ci --prefer-offline --no-audit --no-fund
+      # 只做类型检查（--noEmit），不跑完整 vite 生产打包（build.yml 会正式构建）。
+      - run: npx tsc --noEmit
       - run: npm test

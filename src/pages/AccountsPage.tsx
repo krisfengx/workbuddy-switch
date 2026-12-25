@@ -243,7 +243,7 @@ export default function AccountsPage() {
   const checkinAvailable = variantSupportsCheckin(variant);
   /** 旅行 chip 与旅行状态轮询只在自动旅行开启后生效（配置未读到 = 未开启）。 */
   const autoTravelEnabled = travelAvailable && autoTravelConfig?.enabled === true;
-  /** 刷新按钮文案：国际版没有签到接口，只刷新积分。 */
+  /** 刷新按钮文案：按档位是否支持签到区分（国内版与国际版均支持签到）。 */
   const refreshCreditsLabel = checkinAvailable ? "刷新全部账号积分并签到（仅在签到时间段内签到；忽略已关闭自动签到的账号）" : "刷新全部账号积分";
   /** 关闭自动签到的账号 id（配置未读到/读取失败 = 空名单）。 */
   const excludedCheckinIds = useMemo(

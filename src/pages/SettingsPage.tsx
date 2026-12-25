@@ -605,7 +605,7 @@ function AutoCheckinCard() {
     });
   }
 
-  /** 逐账号开关只列出支持签到的档位（国际版签到接口未开放）。 */
+  /** 逐账号开关列出支持签到的档位（国内版与国际版均支持，企业版由后端跳过）。 */
   const checkinAccounts = accounts.filter((account) => variantSupportsCheckin(accountVariant(account)));
   const excludedIds = new Set(cfg?.excluded_account_ids ?? []);
   const windowIssue = cfg ? checkinWindowIssue(cfg.checkin_start, cfg.checkin_end) : null;

@@ -365,12 +365,11 @@ impl WbVariant {
 
     /// 该档位是否支持签到，**同时门控请求与待签到集合**。
     ///
-    /// 国际版没有签到接口：签到链路（自动周期、一键签到、单账号）在发起任何请求前
-    /// 一律跳过国际版账号（见 `checkin::checkin_account`）。它们因此永不产生签到
-    /// 日志，也不计入「今天是否全部已签到」的待签到集合，否则托盘会一直显示
-    /// 「可签到」（见 `checkin::accounts_checked_in_today`）。
+    /// 国内版与国际版均有每日签到体系（国际版 WorkBuddy AI 5.12+ 已上线，5.13.4
+    /// 实测 `/v2/billing/meter/checkin-activity-status` 与 `/v2/billing/meter/daily-checkin`
+    /// 均返回 code=0）。企业版账号不走个人成长签到，由 `checkin` 按 `enterpriseId` 跳过。
     pub fn supports_checkin(self) -> bool {
-        matches!(self, Self::Cn)
+        matches!(self, Self::Cn | Self::Ai)
     }
 
     /// 是否支持切换时复制会话（能力探测，见 `session::session_copy_supported_at`）。
@@ -615,9 +614,9 @@ mod tests {
     fn capability_declarations() {
         assert!(WbVariant::Cn.supports_travel());
         assert!(!WbVariant::Ai.supports_travel());
-        // 国际版无签到接口：既不参与签到请求，也不参与「今天是否全部已签到」判定。
+        // 国内版与国际版均已开放每日签到（企业版另由 is_enterprise_account 过滤）。
         assert!(WbVariant::Cn.supports_checkin());
-        assert!(!WbVariant::Ai.supports_checkin());
+        assert!(WbVariant::Ai.supports_checkin());
     }
 
     #[test]
