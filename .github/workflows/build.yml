@@ -170,6 +170,18 @@ jobs:
           VER: ${{ needs.select-matrix.outputs.version }}
         run: python3 scripts/sync-version.py "$VER"
 
+      # UI/CLI 版本号来自 wb-switch-core 的 CARGO_PKG_VERSION，必须确认所有工作区
+      # Cargo.toml 都已同步，否则安装包会显示仓库基线旧版本并提示更新到自己。
+      - name: Verify version sync
+        shell: bash
+        env:
+          VER: ${{ needs.select-matrix.outputs.version }}
+        run: |
+          for f in src-tauri/Cargo.toml crates/wb-switch-core/Cargo.toml crates/wb-switch-server/Cargo.toml; do
+            grep -q "^version = \"$VER\"" "$f" || { echo "error: $f not synced to $VER" >&2; exit 1; }
+          done
+          echo "version sync verified: $VER"
+
       # 前端构建产物（CLI 二进制 rust-embed 嵌入 + Tauri App 使用）
       - name: Build frontend
         run: |
