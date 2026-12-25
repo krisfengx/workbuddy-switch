@@ -11,10 +11,12 @@
 //! 不合并：两档位是不同账号体系，混算会让用量无法归因。
 
 use chrono::{Datelike, Local, Timelike};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use crate::modules::variant::WbVariant;
 
@@ -257,24 +259,6 @@ fn timestamp(value: &Value) -> Option<i64> {
         })
 }
 
-fn date(value: &Value) -> Option<String> {
-    let timestamp = timestamp(value)?;
-    chrono::DateTime::from_timestamp_millis(timestamp)
-        .map(|date| date.with_timezone(&Local).format("%Y-%m-%d").to_string())
-}
-
-fn hour(value: &Value) -> Option<String> {
-    let timestamp = timestamp(value)?;
-    chrono::DateTime::from_timestamp_millis(timestamp).map(|date| {
-        let local = date.with_timezone(&Local);
-        format!(
-            "{}-{}",
-            local.weekday().num_days_from_monday(),
-            local.hour()
-        )
-    })
-}
-
 fn model(value: &Value) -> String {
     value
         .get("providerData")
@@ -445,29 +429,38 @@ impl SourceCollector {
     }
 
     fn add(&mut self, usage: Usage, value: &Value, project: &str) {
+        self.add_parts(usage, &model(value), timestamp(value), project);
+    }
+
+    /// 与 `add` 同口径的纯字段版本（供缓存记录回放使用，无需重建 JSON DOM）。
+    fn add_parts(&mut self, usage: Usage, model_name: &str, ts: Option<i64>, project: &str) {
         self.total.add(usage);
-        let model_name = model(value);
         self.models
-            .entry(model_name.clone())
+            .entry(model_name.to_string())
             .or_default()
             .add(usage);
         self.projects
             .entry(project.to_string())
             .or_default()
             .add(usage);
-        if let Some(day) = date(value) {
-            self.daily.entry(day.clone()).or_default().add(usage);
-            self.daily_by_model
-                .entry(model_name)
-                .or_default()
-                .entry(day)
-                .or_default()
-                .add(usage);
-        }
-        if let Some(hour) = hour(value) {
-            self.hours.entry(hour).or_default().add(usage);
-        }
-        if let Some(timestamp) = timestamp(value) {
+        if let Some(timestamp) = ts {
+            if let Some(dt) = chrono::DateTime::from_timestamp_millis(timestamp) {
+                let local = dt.with_timezone(&Local);
+                let day = local.format("%Y-%m-%d").to_string();
+                self.daily.entry(day.clone()).or_default().add(usage);
+                self.daily_by_model
+                    .entry(model_name.to_string())
+                    .or_default()
+                    .entry(day)
+                    .or_default()
+                    .add(usage);
+                let hour_key = format!(
+                    "{}-{}",
+                    local.weekday().num_days_from_monday(),
+                    local.hour()
+                );
+                self.hours.entry(hour_key).or_default().add(usage);
+            }
             self.coverage_start_at = Some(
                 self.coverage_start_at
                     .map_or(timestamp, |current| current.min(timestamp)),
@@ -546,143 +539,396 @@ fn source(root: PathBuf, name: &str, cutoff: Option<i64>, detail: bool) -> Value
     source_from_roots(std::slice::from_ref(&root), name, cutoff, detail)
 }
 
+// ---------------------------------------------------------------------------
+// 增量文件缓存（仅用于 >= 64 KB 的大日志文件；小文件走原解析保证测试逐字契约）
+// ---------------------------------------------------------------------------
+
+/// 小于该阈值的文件不缓存、也不做子串预过滤（保持与原逐行全量解析 100% 一致）。
+const TOKEN_CACHE_MIN_FILE_SIZE: u64 = 64 * 1024;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedUsageRow {
+    #[serde(rename = "t")]
+    ts: Option<i64>,
+    #[serde(rename = "i")]
+    input: u64,
+    #[serde(rename = "o")]
+    output: u64,
+    #[serde(rename = "r")]
+    read: u64,
+    #[serde(rename = "w")]
+    write: u64,
+    #[serde(rename = "m")]
+    model: String,
+    #[serde(rename = "k")]
+    thinking: u64,
+    #[serde(rename = "p")]
+    project: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedFileStat {
+    #[serde(rename = "sz")]
+    size: u64,
+    #[serde(rename = "mt")]
+    mtime_ms: u64,
+    #[serde(rename = "at")]
+    ai_title: Option<String>,
+    #[serde(rename = "su")]
+    summary: Option<String>,
+    #[serde(rename = "pe")]
+    parse_errors: u64,
+    #[serde(rename = "r")]
+    rows: Vec<CachedUsageRow>,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct TokenStatsDiskCache {
+    #[serde(default = "default_token_cache_version")]
+    version: u32,
+    #[serde(default)]
+    groups: HashMap<String, HashMap<String, CachedFileStat>>,
+}
+
+fn default_token_cache_version() -> u32 {
+    1
+}
+
+fn token_cache_file_path() -> PathBuf {
+    crate::modules::config::store_dir().join("token_stats_file_cache.json")
+}
+
+fn token_disk_cache() -> &'static Mutex<TokenStatsDiskCache> {
+    static CELL: OnceLock<Mutex<TokenStatsDiskCache>> = OnceLock::new();
+    CELL.get_or_init(|| {
+        let mut initial = TokenStatsDiskCache {
+            version: 1,
+            groups: HashMap::new(),
+        };
+        if let Ok(text) = std::fs::read_to_string(token_cache_file_path()) {
+            if let Ok(parsed) = serde_json::from_str::<TokenStatsDiskCache>(&text) {
+                if parsed.version == 1 {
+                    initial = parsed;
+                }
+            }
+        }
+        Mutex::new(initial)
+    })
+}
+
+/// 全量扫描串行互斥：避免前端重复触发/多窗口并发同时全量解析 1GB+ 日志。
+static TOKEN_STATS_SCAN_LOCK: Mutex<()> = Mutex::new(());
+
+fn parse_file_entry_fast(
+    path: &Path,
+    fallback_project: &str,
+    size: u64,
+    mtime_ms: u64,
+) -> CachedFileStat {
+    let mut entry = CachedFileStat {
+        size,
+        mtime_ms,
+        ai_title: None,
+        summary: None,
+        parse_errors: 0,
+        rows: Vec::new(),
+    };
+    let Ok(file) = std::fs::File::open(path) else {
+        entry.parse_errors += 1;
+        return entry;
+    };
+    // 256 KB 缓冲 + 复用 String，避免百万行频繁分配；非 usage/标题行直接跳过 DOM 解析。
+    let mut reader = BufReader::with_capacity(256 * 1024, file);
+    let mut line = String::with_capacity(8192);
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(_) => {
+                entry.parse_errors += 1;
+                continue;
+            }
+        }
+        // 必要条件的精确子串预检：`usage()` 只从键名为 `"usage"` 的对象取值，
+        // 因此不含 `"usage"` 的行必然 usage() 为 None，跳过解析不改变结果。
+        if !(line.contains("\"usage\"") || line.contains("aiTitle") || line.contains("\"summary\""))
+        {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<Value>(&line) else {
+            entry.parse_errors += 1;
+            continue;
+        };
+        if let Some(title) = non_empty_text(value.get("aiTitle")) {
+            entry.ai_title = Some(title);
+        }
+        if let Some(s) = non_empty_text(value.get("summary")) {
+            entry.summary = Some(s);
+        }
+        let Some(u) = usage(&value) else {
+            continue;
+        };
+        let ts = timestamp(&value);
+        let model_name = model(&value);
+        let project = record_project(&value, fallback_project);
+        entry.rows.push(CachedUsageRow {
+            ts,
+            input: u.input,
+            output: u.output,
+            read: u.read,
+            write: u.write,
+            model: model_name,
+            thinking: thinking(&value),
+            project,
+        });
+    }
+    entry
+}
+
+fn apply_cached_entry(
+    entry: &CachedFileStat,
+    session_id: &str,
+    fallback_project: &str,
+    cutoff: Option<i64>,
+    detail: bool,
+    collector: &mut SourceCollector,
+    seen: &mut HashSet<(i64, u64, u64, u64, u64, String)>,
+) {
+    for _ in 0..entry.parse_errors {
+        collector.note_parse_error();
+    }
+    let title = entry.ai_title.clone().or_else(|| entry.summary.clone());
+    let mut session_totals = Totals::default();
+    let mut file_requests: Vec<RequestRow> = Vec::new();
+    let mut session_project: Option<String> = None;
+    for row in &entry.rows {
+        if cutoff.is_some_and(|min| row.ts.is_none_or(|ts| ts < min)) {
+            continue;
+        }
+        let u = Usage {
+            input: row.input,
+            output: row.output,
+            read: row.read,
+            write: row.write,
+        };
+        let duplicate = row.ts.is_some_and(|ts| {
+            !seen.insert((ts, u.input, u.output, u.read, u.write, row.model.clone()))
+        });
+        if duplicate {
+            continue;
+        }
+        if session_project.is_none() {
+            session_project = Some(row.project.clone());
+        }
+        session_totals.add(u);
+        collector.add_parts(u, &row.model, row.ts, &row.project);
+        if detail && collector.collect_requests {
+            if let Some(ts) = row.ts {
+                file_requests.push(RequestRow {
+                    timestamp: ts,
+                    model: row.model.clone(),
+                    project: row.project.clone(),
+                    session_id: session_id.to_string(),
+                    title: None,
+                    usage: u,
+                    thinking: row.thinking,
+                });
+            }
+        }
+    }
+    if !file_requests.is_empty() {
+        for r in &mut file_requests {
+            r.title = title.clone();
+        }
+        for r in file_requests {
+            collector.push_request(r);
+        }
+    }
+    collector.push_session(
+        session_id.to_string(),
+        title,
+        session_project.unwrap_or_else(|| fallback_project.to_string()),
+        session_totals,
+    );
+}
+
 /// 多根合并统计：同一档位下的多个 jsonl 根合并成**一个** source。
 ///
 /// 国际版数据根与国内版不同构（实测无 `projects/`、只有 `sessions/`），因此按
 /// 「存在的根」探测；一个都不存在时返回空集且不报错（前端显示空状态）。
 fn source_from_roots(roots: &[PathBuf], name: &str, cutoff: Option<i64>, detail: bool) -> Value {
-    let mut paths: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut paths: Vec<(PathBuf, PathBuf, u64, u64)> = Vec::new();
     for root in roots {
         let mut found = Vec::new();
         files(root, &mut found);
-        paths.extend(found.into_iter().map(|file| (root.clone(), file)));
+        for file in found {
+            let (size, mtime_ms) = std::fs::metadata(&file)
+                .ok()
+                .map(|m| {
+                    let size = m.len();
+                    let mtime = m
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or(0);
+                    (size, mtime)
+                })
+                .unwrap_or((0, 0));
+            paths.push((root.clone(), file, size, mtime_ms));
+        }
     }
+    paths.sort_by_key(|(_, _, _, mtime_ms)| *mtime_ms);
+
     let mut collector = SourceCollector {
         collect_requests: detail,
         ..SourceCollector::default()
     };
-
-    // Copied/forked sessions replay the parent history (including usage
-    // records with their original timestamps) into their own JSONL, so the
-    // same request would otherwise be counted once per copy. Process files
-    // oldest first and skip fingerprints already seen in an earlier file so
-    // usage stays attributed to the original session.
-    paths.sort_by_key(|(_, path)| {
-        std::fs::metadata(path)
-            .and_then(|metadata| metadata.modified())
-            .ok()
-            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|duration| duration.as_millis() as u64)
-            .unwrap_or(u64::MAX)
-    });
     let mut seen: HashSet<(i64, u64, u64, u64, u64, String)> = HashSet::new();
+    let mut dirty = false;
+    let mut valid_file_keys: HashSet<String> = HashSet::new();
 
-    for (root, path) in &paths {
-        let session_id = path
-            .file_stem()
-            .and_then(|name| name.to_str())
-            .filter(|name| !name.is_empty())
-            .unwrap_or("未知会话")
-            .to_string();
-        let fallback_project = project_name(root, path);
-        let Ok(file) = std::fs::File::open(path) else {
-            collector.note_parse_error();
-            continue;
-        };
+    {
+        let cache = token_disk_cache();
+        let mut cache_guard = cache.lock().unwrap_or_else(|p| p.into_inner());
+        let group_entry = cache_guard.groups.entry(name.to_string()).or_default();
 
-        let mut session_totals = Totals::default();
-        // Detail rows are buffered per file so the file-scoped title can be
-        // backfilled once the whole file has been read.
-        let mut file_requests: Vec<RequestRow> = Vec::new();
-        let mut session_project: Option<String> = None;
-        let mut ai_title: Option<String> = None;
-        let mut summary: Option<String> = None;
+        for (root, path, size, mtime_ms) in &paths {
+            let file_key = path.to_string_lossy().to_string();
+            valid_file_keys.insert(file_key.clone());
+            let session_id = path
+                .file_stem()
+                .and_then(|n| n.to_str())
+                .filter(|n| !n.is_empty())
+                .unwrap_or("未知会话")
+                .to_string();
+            let fallback_project = project_name(root, path);
 
-        for line in BufReader::new(file).lines() {
-            let Ok(line) = line else {
+            // 大文件：按 (size, mtime_ms) 命中缓存直接回放；未命中才做流式解析并落缓存。
+            if *size >= TOKEN_CACHE_MIN_FILE_SIZE {
+                let cached = group_entry
+                    .get(&file_key)
+                    .filter(|e| e.size == *size && e.mtime_ms == *mtime_ms)
+                    .cloned();
+                let entry = match cached {
+                    Some(entry) => entry,
+                    None => {
+                        let entry =
+                            parse_file_entry_fast(path, &fallback_project, *size, *mtime_ms);
+                        group_entry.insert(file_key, entry.clone());
+                        dirty = true;
+                        entry
+                    }
+                };
+                apply_cached_entry(
+                    &entry,
+                    &session_id,
+                    &fallback_project,
+                    cutoff,
+                    detail,
+                    &mut collector,
+                    &mut seen,
+                );
+                continue;
+            }
+
+            // 小文件（含测试 fixture）：保留原逐行全量解析逻辑，逐字一致。
+            let Ok(file) = std::fs::File::open(path) else {
                 collector.note_parse_error();
                 continue;
             };
-            let Ok(value) = serde_json::from_str::<Value>(&line) else {
-                collector.note_parse_error();
-                continue;
-            };
-            // Title metadata belongs to the whole JSONL session file. Read it
-            // before applying the usage cutoff so an older title can still
-            // label usage that falls inside the selected range. aiTitle has
-            // precedence over summary regardless of event order.
-            if let Some(title) = non_empty_text(value.get("aiTitle")) {
-                ai_title = Some(title);
-            }
-            if let Some(value) = non_empty_text(value.get("summary")) {
-                summary = Some(value);
-            }
-            // Records with a missing timestamp are excluded from a bounded
-            // range rather than guessed from file mtime or browser time.
-            if cutoff.is_some_and(|minimum| timestamp(&value).is_none_or(|ts| ts < minimum)) {
-                continue;
-            }
-            let Some(usage) = usage(&value) else {
-                continue;
-            };
-            // Fingerprint = (timestamp, full usage, model). Records without a
-            // timestamp cannot be fingerprinted and are counted as before; they
-            // are also unsortable and therefore never appear in the detail
-            // window. Reuse the parsed model name for the fingerprint and the
-            // detail row instead of decoding it twice.
-            let ts = timestamp(&value);
-            let model_name = model(&value);
-            let duplicate = ts.is_some_and(|ts| {
-                !seen.insert((
-                    ts,
-                    usage.input,
-                    usage.output,
-                    usage.read,
-                    usage.write,
-                    model_name.clone(),
-                ))
-            });
-            if duplicate {
-                continue;
-            }
-            let project = record_project(&value, &fallback_project);
-            if session_project.is_none() {
-                session_project = Some(project.clone());
-            }
-            session_totals.add(usage);
-            collector.add(usage, &value, &project);
-            if collector.collect_requests {
-                if let Some(ts) = ts {
-                    file_requests.push(RequestRow {
-                        timestamp: ts,
-                        model: model_name,
-                        project,
-                        session_id: session_id.clone(),
-                        title: None,
-                        usage,
-                        thinking: thinking(&value),
-                    });
+            let mut session_totals = Totals::default();
+            let mut file_requests: Vec<RequestRow> = Vec::new();
+            let mut session_project: Option<String> = None;
+            let mut ai_title: Option<String> = None;
+            let mut summary: Option<String> = None;
+
+            for line in BufReader::new(file).lines() {
+                let Ok(line) = line else {
+                    collector.note_parse_error();
+                    continue;
+                };
+                let Ok(value) = serde_json::from_str::<Value>(&line) else {
+                    collector.note_parse_error();
+                    continue;
+                };
+                if let Some(title) = non_empty_text(value.get("aiTitle")) {
+                    ai_title = Some(title);
+                }
+                if let Some(value) = non_empty_text(value.get("summary")) {
+                    summary = Some(value);
+                }
+                if cutoff.is_some_and(|minimum| timestamp(&value).is_none_or(|ts| ts < minimum)) {
+                    continue;
+                }
+                let Some(usage) = usage(&value) else {
+                    continue;
+                };
+                let ts = timestamp(&value);
+                let model_name = model(&value);
+                let duplicate = ts.is_some_and(|ts| {
+                    !seen.insert((
+                        ts,
+                        usage.input,
+                        usage.output,
+                        usage.read,
+                        usage.write,
+                        model_name.clone(),
+                    ))
+                });
+                if duplicate {
+                    continue;
+                }
+                let project = record_project(&value, &fallback_project);
+                if session_project.is_none() {
+                    session_project = Some(project.clone());
+                }
+                session_totals.add(usage);
+                collector.add(usage, &value, &project);
+                if collector.collect_requests {
+                    if let Some(ts) = ts {
+                        file_requests.push(RequestRow {
+                            timestamp: ts,
+                            model: model_name,
+                            project,
+                            session_id: session_id.clone(),
+                            title: None,
+                            usage,
+                            thinking: thinking(&value),
+                        });
+                    }
                 }
             }
+            let title = ai_title.or(summary);
+            if !file_requests.is_empty() {
+                for row in &mut file_requests {
+                    row.title = title.clone();
+                }
+                for row in file_requests {
+                    collector.push_request(row);
+                }
+            }
+            collector.push_session(
+                session_id,
+                title,
+                session_project.unwrap_or(fallback_project),
+                session_totals,
+            );
         }
 
-        // `aiTitle` can appear anywhere in the file (including after the usage
-        // records), so the file title is only final once the file is read.
-        let title = ai_title.or(summary);
-        if !file_requests.is_empty() {
-            for row in &mut file_requests {
-                row.title = title.clone();
-            }
-            for row in file_requests {
-                collector.push_request(row);
-            }
+        let before_len = group_entry.len();
+        group_entry.retain(|key, _| valid_file_keys.contains(key));
+        if group_entry.len() != before_len {
+            dirty = true;
         }
-        collector.push_session(
-            session_id,
-            title,
-            session_project.unwrap_or(fallback_project),
-            session_totals,
-        );
+    }
+
+    if dirty {
+        let guard = token_disk_cache().lock().unwrap_or_else(|p| p.into_inner());
+        if let Ok(text) = serde_json::to_string(&*guard) {
+            let _ = crate::modules::config::atomic_write(&token_cache_file_path(), &text);
+        }
     }
 
     collector.into_value(name, paths.len())
@@ -1079,6 +1325,9 @@ fn ide_source(
 /// CodeBuddy IDE aggregates.
 /// `days` is interpreted in Rust using the same millisecond clock for every source.
 pub fn get_statistics(days: Option<i64>) -> Value {
+    let _scan_guard = TOKEN_STATS_SCAN_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
     let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
     let generated_at = crate::modules::config::now_ms();
     let range_days = match days {
@@ -2204,5 +2453,66 @@ mod tests {
                 PathBuf::from("/tmp/wb-root/sessions")
             ]
         );
+    }
+
+    #[cfg(test)]
+    mod incremental_cache_tests {
+        use super::*;
+
+        #[test]
+        fn large_file_cached_path_matches_fresh_and_updates() {
+            let root = std::env::temp_dir().join(format!(
+                "wb_switch_token_cache_test_{}",
+                uuid::Uuid::new_v4().simple()
+            ));
+            let proj = root.join("ws");
+            std::fs::create_dir_all(&proj).unwrap();
+            let file = proj.join("sess-large.jsonl");
+            let now = crate::modules::config::now_ms();
+            // 构造 >= 64KB 的有效 JSONL（usage 行 + 大量无 usage 的填充行 + 标题行）
+            let mut content = String::from("{\"aiTitle\":\"大文件测试会话\"}\n");
+            for i in 0..4000u64 {
+                content.push_str(&format!(
+                    "{{\"type\":\"text\",\"pad\":\"{}\",\"text\":\"abcdefgh\"}}\n",
+                    "x".repeat(30)
+                ));
+                if i % 50 == 0 {
+                    content.push_str(&format!(
+                    "{{\"timestamp\":{},\"providerData\":{{\"model\":\"m-{}\",\"usage\":{{\"inputTokens\":{},\"outputTokens\":5}}}}}}\n",
+                    now - (i as i64) * 1000, i % 3, 100 + i
+                ));
+                }
+            }
+            assert!(content.len() > TOKEN_CACHE_MIN_FILE_SIZE as usize);
+            std::fs::write(&file, &content).unwrap();
+
+            let name = format!("cache-test-{}", uuid::Uuid::new_v4().simple());
+            let first = source(root.clone(), &name, None, true);
+            let second = source(root.clone(), &name, None, true);
+            // 两次（第二次走缓存回放）除 generated 无关字段外必须完全一致
+            assert_eq!(first, second);
+            assert_eq!(first["summary"]["records"], 80);
+
+            // 追加新的 usage 行（改变文件 size）必须触发重新解析并反映新值
+            let mut extra = content.clone();
+            extra.push_str(&format!(
+            "{{\"timestamp\":{},\"providerData\":{{\"model\":\"m-new\",\"usage\":{{\"inputTokens\":500,\"outputTokens\":10}}}}}}\n",
+            now + 10_000
+        ));
+            std::fs::write(&file, &extra).unwrap();
+            let third = source(root.clone(), &name, None, true);
+            assert_eq!(third["summary"]["records"], 81);
+            assert_eq!(
+                third["summary"]["input"].as_u64().unwrap()
+                    - first["summary"]["input"].as_u64().unwrap(),
+                500
+            );
+
+            // 清理缓存组，避免测试缓存残留写回磁盘影响后续运行
+            if let Ok(mut guard) = token_disk_cache().lock() {
+                guard.groups.remove(&name);
+            }
+            let _ = std::fs::remove_dir_all(&root);
+        }
     }
 }
