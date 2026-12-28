@@ -195,6 +195,17 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
     });
   }
 
+  function setEmptySpaces(keys: string[], checked: boolean) {
+    setSelectedSpaces((prev) => {
+      const next = new Set(prev);
+      for (const key of keys) {
+        if (checked) next.add(key);
+        else next.delete(key);
+      }
+      return next;
+    });
+  }
+
   async function doSwitch() {
     if (!account) return;
     setBusy(true);
@@ -425,7 +436,10 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
   const needsPermission = error.includes("无权限");
   // 复制会话只列出磁盘上有 .jsonl 正文（hasHistory）的会话；无正文的预热空壳/草稿没有可复制内容。
   const copyableSessions = sessions.filter((s) => s.hasHistory);
-  const sessionsEmpty = !loadingSessions && copyableSessions.length === 0;
+  // 空状态必须同时看已注册的空空间分组：没有可复制会话但注册了空间时，仍要渲染
+  // SessionTreeList 显示「暂无任务」并允许勾选复制空间，不能提前落到空提示。
+  const hasCopyableContent = copyableSessions.length > 0 || spaceFolders.length > 0;
+  const sessionsEmpty = !loadingSessions && !hasCopyableContent;
   const copyHint = loadingSessions
     ? "正在加载会话…"
     : error && sessionsEmpty
@@ -434,7 +448,9 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
         ? currentUid
           ? "当前账号暂无会话，无法复制"
           : "未检测到当前登录账号，无法列出会话"
-        : "把当前账号勾选的会话复制给目标账号（复制后归属目标账号）；已经复制过的不会重复复制";
+        : copyableSessions.length === 0
+          ? "当前账号暂无可复制会话，可勾选下方空间分组复制到目标账号"
+          : "把当前账号勾选的会话复制给目标账号（复制后归属目标账号）；已经复制过的不会重复复制";
 
   // 关联 tab 不可用（国际版能力判定不通过）时回落到复制会话，避免停在空 tab。
   useEffect(() => {
@@ -467,7 +483,7 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
         >
           <Loader2 className="animate-spin" /> 加载会话…
         </div>
-      ) : copyableSessions.length === 0 ? (
+      ) : !hasCopyableContent ? (
         <p
           className={`flex items-center justify-center px-3 text-center text-sm text-muted-foreground ${LIST_MIN_H}`}
         >
@@ -477,7 +493,11 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
         <SessionTreeList
           sessions={copyableSessions}
           spaceFolders={spaceFolders}
-          emptySpaceSelection={{ selected: selectedSpaces, onToggle: toggleEmptySpace }}
+          emptySpaceSelection={{
+            selected: selectedSpaces,
+            onToggle: toggleEmptySpace,
+            onSetSelected: setEmptySpaces,
+          }}
           selected={selected}
           expanded={expanded}
           onToggleSession={toggleSession}

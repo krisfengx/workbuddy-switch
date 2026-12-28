@@ -432,6 +432,15 @@ fn logout_marker_path(auth_path: &Path) -> PathBuf {
     PathBuf::from(marker)
 }
 
+/// 登录态文件是否存在官方退出标记（`.logged-out`）。
+///
+/// 官方客户端登出后会写入该标记并优先读取它：即使 `.info` 仍留有凭据也视为未登录。
+/// 所有判断「当前是否已登录」的调用方（当前 uid、会话来源 uid）都必须尊重它，
+/// 否则会把登出后残留的旧凭据当成有效登录态。
+pub fn is_logged_out(path: &Path) -> bool {
+    logout_marker_path(path).exists()
+}
+
 fn setdefault(map: &mut Map<String, Value>, key: &str, value: Value) {
     if !map.contains_key(key) {
         map.insert(key.to_string(), value);

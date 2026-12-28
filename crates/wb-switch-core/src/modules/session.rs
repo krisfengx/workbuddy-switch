@@ -512,32 +512,55 @@ fn list_space_folders_for_user_at(paths: &SessionPaths, uid: &str) -> Vec<String
     let Some(conn) = open_db(&db, true) else {
         return Vec::new();
     };
-    if !table_exists(&conn, "spaces") || !table_exists(&conn, "space_folders") {
+    if !table_exists(&conn, "spaces") {
         return Vec::new();
     }
-    let Ok(mut stmt) = conn.prepare(
-        "SELECT sf.path, sf.space_id FROM space_folders sf JOIN spaces s ON s.id = sf.space_id \
-         WHERE s.user_id = ?1 AND (s.deleted_at IS NULL OR s.deleted_at = -1) \
-         ORDER BY COALESCE(s.pinned, 0) DESC, COALESCE(s.sort_order, 999999) ASC, COALESCE(sf.sort_order, 0) ASC",
-    ) else {
+    let has_folders = table_exists(&conn, "space_folders");
+    // 列名兼容：当前客户端 space_folders 用 path，历史版本 / 旧测试 fixture 可能是 folder_path。
+    let folder_path_expr = if !has_folders {
+        "NULL"
+    } else if column_exists(&conn, "space_folders", "path") {
+        "sf.path"
+    } else if column_exists(&conn, "space_folders", "folder_path") {
+        "sf.folder_path"
+    } else {
+        "NULL"
+    };
+    let primary_expr = if column_exists(&conn, "spaces", "primary_folder_path") {
+        "NULLIF(TRIM(s.primary_folder_path), '')"
+    } else {
+        "NULL"
+    };
+    let folder_sort_expr = if has_folders && column_exists(&conn, "space_folders", "sort_order") {
+        ", COALESCE(sf.sort_order, 0) ASC"
+    } else {
+        ""
+    };
+    // 一个空间可关联多个目录（space_folders 主键为 (space_id, path)），且活跃空间也可能
+    // 没有任何 folder 行、只在 primary_folder_path 上登记目录。用 LEFT JOIN + 兜底表达式
+    // 同时覆盖两类；不能按 space_id 去重，否则多目录空间只会留下第一个目录。
+    let sql = if has_folders {
+        format!(
+            "SELECT COALESCE(NULLIF(TRIM({folder_path_expr}), ''), {primary_expr}) AS folder_path \
+             FROM spaces s LEFT JOIN space_folders sf ON sf.space_id = s.id \
+             WHERE s.user_id = ?1 AND (s.deleted_at IS NULL OR s.deleted_at = -1) \
+             ORDER BY COALESCE(s.pinned, 0) DESC, COALESCE(s.sort_order, 999999) ASC{folder_sort_expr}"
+        )
+    } else {
+        format!(
+            "SELECT {primary_expr} AS folder_path FROM spaces s \
+             WHERE s.user_id = ?1 AND (s.deleted_at IS NULL OR s.deleted_at = -1) \
+             ORDER BY COALESCE(s.pinned, 0) DESC, COALESCE(s.sort_order, 999999) ASC"
+        )
+    };
+    let Ok(mut stmt) = conn.prepare(&sql) else {
         return Vec::new();
     };
-    let rows = stmt.query_map([uid], |row| {
-        Ok((
-            row.get::<_, Option<String>>(0)?,
-            row.get::<_, Option<String>>(1)?,
-        ))
-    });
+    let rows = stmt.query_map([uid], |row| row.get::<_, Option<String>>(0));
     let mut out: Vec<String> = Vec::new();
-    let mut seen_ids = std::collections::HashSet::new();
     let mut seen_paths = std::collections::HashSet::new();
     if let Ok(iter) = rows {
-        for r in iter.flatten() {
-            let Some(raw_path) = r.0 else { continue };
-            let space_id = r.1.unwrap_or_default();
-            if !space_id.is_empty() && !seen_ids.insert(space_id) {
-                continue;
-            }
+        for raw_path in iter.flatten().flatten() {
             let norm = raw_path
                 .trim()
                 .replace('\\', "/")
@@ -553,7 +576,13 @@ fn list_space_folders_for_user_at(paths: &SessionPaths, uid: &str) -> Vec<String
 }
 
 /// 从指定登录态文件读取 uid（单测注入临时文件用）。
+///
+/// 带 `.logged-out` 退出标记的文件视为未登录：官方客户端登出后可能保留 `.info`
+/// 旧凭据，直接读 uid 会把残留登录态当成当前账号。
 pub fn current_user_uid_at(auth_file: &Path) -> Option<String> {
+    if auth_file::is_logged_out(auth_file) {
+        return None;
+    }
     let auth = auth_file::read_auth_file_at(auth_file)?;
     auth.get("account")
         .and_then(|a| a.get("uid"))
@@ -570,7 +599,13 @@ fn source_uid_for_paths(paths: &SessionPaths, variant: WbVariant) -> Option<Stri
     }
     let active = variant.active_auth_file_path();
     let legacy = variant.auth_file_path();
-    if paths.auth_file == active && legacy != active {
+    // 回退旧路径前必须确认两边都没有退出标记：active 带标记说明官方已登出，
+    // legacy 带标记说明旧路径同样已登出，都不能再当作当前来源账号。
+    if paths.auth_file == active
+        && legacy != active
+        && !auth_file::is_logged_out(&paths.auth_file)
+        && !auth_file::is_logged_out(&legacy)
+    {
         return current_user_uid_from_pair(&paths.auth_file, Some(&legacy));
     }
     None
@@ -10907,6 +10942,15 @@ mod tests {
                 Some("u-from-active"),
                 "主路径存在时优先主路径"
             );
+
+            // 退出标记优先于残留凭据：官方登出后即使 .info 还在也视为未登录，
+            // 不能把旧 uid 当作当前来源账号。
+            std::fs::write(dir.join("new.info.logged-out"), "logged-out").unwrap();
+            assert_eq!(
+                current_user_uid_at(&primary),
+                None,
+                "带退出标记的登录态文件不得视为已登录"
+            );
             let _ = std::fs::remove_dir_all(&dir);
         }
     }
@@ -10982,6 +11026,51 @@ mod tests {
                     "E:/ws/SoundFlow".to_string(),
                 ],
                 "deleted_at=-1 的活跃空间都应保留（即便暂无任务），正时间戳已删除和他人空间不列"
+            );
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        #[test]
+        fn space_folders_keeps_multiple_folders_and_primary_path_fallback() {
+            let root = std::env::temp_dir().join(format!(
+                "wb_switch_space_multi_folders_{}",
+                uuid::Uuid::new_v4().simple()
+            ));
+            std::fs::create_dir_all(root.join("data")).unwrap();
+            std::fs::create_dir_all(root.join("store")).unwrap();
+            let paths = SessionPaths {
+                store_root: root.join("store"),
+                data_root: root.join("data"),
+                link_namespace: LinkNamespace::WorkBuddy,
+                auth_file: root.join("data/auth.info"),
+            };
+            let conn = Connection::open(paths.workbuddy_db()).unwrap();
+            conn.execute_batch(
+            r#"CREATE TABLE spaces (id TEXT, user_id TEXT, name TEXT, primary_folder_path TEXT, deleted_at INTEGER, status TEXT, pinned INTEGER, sort_order INTEGER);
+             CREATE TABLE space_folders (space_id TEXT, path TEXT, sort_order INTEGER);
+             INSERT INTO spaces VALUES
+               ('s1','u1','Multi','E:/ws/Multi',-1,'active',0,1),
+               ('s2','u1','PrimaryOnly','E:/ws/PrimaryOnly',-1,'active',0,2),
+               ('s3','u1','Deleted','E:/ws/Deleted',1700000000000,'active',0,3);
+             INSERT INTO space_folders VALUES
+               ('s1','E:/ws/MultiA',0),
+               ('s1','E:/ws/MultiB',1),
+               ('s1','E:/ws/MultiC',2),
+               ('s3','E:/ws/Deleted',0);"#,
+        )
+        .unwrap();
+            drop(conn);
+
+            let folders = list_space_folders_for_user_at(&paths, "u1");
+            assert_eq!(
+                folders,
+                vec![
+                    "E:/ws/MultiA".to_string(),
+                    "E:/ws/MultiB".to_string(),
+                    "E:/ws/MultiC".to_string(),
+                    "E:/ws/PrimaryOnly".to_string(),
+                ],
+                "同一空间的多个 folder 必须全部保留；没有 folder 行的活跃空间用 primary_folder_path 兜底"
             );
             let _ = std::fs::remove_dir_all(&root);
         }

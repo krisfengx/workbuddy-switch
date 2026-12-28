@@ -570,8 +570,10 @@ struct CachedUsageRow {
 struct CachedFileStat {
     #[serde(rename = "sz")]
     size: u64,
+    /// 文件修改时间（纳秒）。毫秒精度在同一毫秒内的等长覆写下会误命中旧缓存，
+    /// 因此缓存键使用纳秒时间戳（旧缓存通过 version 升级自动失效）。
     #[serde(rename = "mt")]
-    mtime_ms: u64,
+    mtime_ns: u64,
     #[serde(rename = "at")]
     ai_title: Option<String>,
     #[serde(rename = "su")]
@@ -582,6 +584,9 @@ struct CachedFileStat {
     rows: Vec<CachedUsageRow>,
 }
 
+/// 缓存结构 / 语义变更时递增，旧版本缓存启动时自动丢弃并重建。
+const TOKEN_STATS_CACHE_VERSION: u32 = 2;
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct TokenStatsDiskCache {
     #[serde(default = "default_token_cache_version")]
@@ -591,23 +596,34 @@ struct TokenStatsDiskCache {
 }
 
 fn default_token_cache_version() -> u32 {
-    1
+    TOKEN_STATS_CACHE_VERSION
 }
 
+#[cfg(not(test))]
 fn token_cache_file_path() -> PathBuf {
     crate::modules::config::store_dir().join("token_stats_file_cache.json")
+}
+
+/// 测试进程使用独立的临时缓存文件，避免 `cargo test` 把随机测试分组写进用户真实的
+/// `~/.wb-switch/token_stats_file_cache.json`（测试清理只删内存 group，不会写回磁盘）。
+#[cfg(test)]
+fn token_cache_file_path() -> PathBuf {
+    std::env::temp_dir().join(format!(
+        "wb_switch_token_stats_cache_test_{}.json",
+        std::process::id()
+    ))
 }
 
 fn token_disk_cache() -> &'static Mutex<TokenStatsDiskCache> {
     static CELL: OnceLock<Mutex<TokenStatsDiskCache>> = OnceLock::new();
     CELL.get_or_init(|| {
         let mut initial = TokenStatsDiskCache {
-            version: 1,
+            version: TOKEN_STATS_CACHE_VERSION,
             groups: HashMap::new(),
         };
         if let Ok(text) = std::fs::read_to_string(token_cache_file_path()) {
             if let Ok(parsed) = serde_json::from_str::<TokenStatsDiskCache>(&text) {
-                if parsed.version == 1 {
+                if parsed.version == TOKEN_STATS_CACHE_VERSION {
                     initial = parsed;
                 }
             }
@@ -619,15 +635,41 @@ fn token_disk_cache() -> &'static Mutex<TokenStatsDiskCache> {
 /// 全量扫描串行互斥：避免前端重复触发/多窗口并发同时全量解析 1GB+ 日志。
 static TOKEN_STATS_SCAN_LOCK: Mutex<()> = Mutex::new(());
 
+/// 预过滤跳过的行做廉价合法性判断。
+///
+/// 旧版逐行 `serde_json::from_str` 会把空行、非 JSON 文本、截断对象计为解析错误；
+/// 这里用 O(n) 字符检查覆盖绝大多数损坏行（空行、非对象/数组/标量开头、首尾括号不配对），
+/// 避免为了 parseErrors 统计把每一行都构建成完整 DOM。首尾合法但内部语法损坏的行
+/// 仍会漏计，属性能与统计口径之间的已知折中。
+fn looks_like_valid_json_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let bytes = trimmed.as_bytes();
+    let first = bytes[0];
+    let last = bytes[bytes.len() - 1];
+    match first {
+        b'{' => last == b'}',
+        b'[' => last == b']',
+        b'"' => bytes.len() >= 2 && last == b'"',
+        b't' => trimmed == "true",
+        b'f' => trimmed == "false",
+        b'n' => trimmed == "null",
+        b'-' | b'0'..=b'9' => last.is_ascii_digit() || last == b'e' || last == b'E',
+        _ => false,
+    }
+}
+
 fn parse_file_entry_fast(
     path: &Path,
     fallback_project: &str,
     size: u64,
-    mtime_ms: u64,
+    mtime_ns: u64,
 ) -> CachedFileStat {
     let mut entry = CachedFileStat {
         size,
-        mtime_ms,
+        mtime_ns,
         ai_title: None,
         summary: None,
         parse_errors: 0,
@@ -651,9 +693,14 @@ fn parse_file_entry_fast(
             }
         }
         // 必要条件的精确子串预检：`usage()` 只从键名为 `"usage"` 的对象取值，
-        // 因此不含 `"usage"` 的行必然 usage() 为 None，跳过解析不改变结果。
+        // 因此不含 `"usage"` 的行必然 usage() 为 None，跳过 DOM 解析不改变结果。
+        // 但旧口径会对损坏的普通行计 parseErrors，跳过前先做廉价合法性检查，
+        // 保持空行 / 截断行 / 非 JSON 行的解析错误统计与旧版一致。
         if !(line.contains("\"usage\"") || line.contains("aiTitle") || line.contains("\"summary\""))
         {
+            if !looks_like_valid_json_line(&line) {
+                entry.parse_errors += 1;
+            }
             continue;
         }
         let Ok(value) = serde_json::from_str::<Value>(&line) else {
@@ -763,7 +810,7 @@ fn source_from_roots(roots: &[PathBuf], name: &str, cutoff: Option<i64>, detail:
         let mut found = Vec::new();
         files(root, &mut found);
         for file in found {
-            let (size, mtime_ms) = std::fs::metadata(&file)
+            let (size, mtime_ns) = std::fs::metadata(&file)
                 .ok()
                 .map(|m| {
                     let size = m.len();
@@ -771,15 +818,15 @@ fn source_from_roots(roots: &[PathBuf], name: &str, cutoff: Option<i64>, detail:
                         .modified()
                         .ok()
                         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                        .map(|d| d.as_millis() as u64)
+                        .map(|d| d.as_nanos() as u64)
                         .unwrap_or(0);
                     (size, mtime)
                 })
                 .unwrap_or((0, 0));
-            paths.push((root.clone(), file, size, mtime_ms));
+            paths.push((root.clone(), file, size, mtime_ns));
         }
     }
-    paths.sort_by_key(|(_, _, _, mtime_ms)| *mtime_ms);
+    paths.sort_by_key(|(_, _, _, mtime_ns)| *mtime_ns);
 
     let mut collector = SourceCollector {
         collect_requests: detail,
@@ -794,7 +841,7 @@ fn source_from_roots(roots: &[PathBuf], name: &str, cutoff: Option<i64>, detail:
         let mut cache_guard = cache.lock().unwrap_or_else(|p| p.into_inner());
         let group_entry = cache_guard.groups.entry(name.to_string()).or_default();
 
-        for (root, path, size, mtime_ms) in &paths {
+        for (root, path, size, mtime_ns) in &paths {
             let file_key = path.to_string_lossy().to_string();
             valid_file_keys.insert(file_key.clone());
             let session_id = path
@@ -805,31 +852,28 @@ fn source_from_roots(roots: &[PathBuf], name: &str, cutoff: Option<i64>, detail:
                 .to_string();
             let fallback_project = project_name(root, path);
 
-            // 大文件：按 (size, mtime_ms) 命中缓存直接回放；未命中才做流式解析并落缓存。
+            // 大文件：按 (size, mtime_ns) 命中缓存直接回放；未命中才做流式解析并落缓存。
+            // 命中时借用缓存条目而不是 clone 整个 rows，避免每次统计都深拷贝全部 usage 行。
             if *size >= TOKEN_CACHE_MIN_FILE_SIZE {
-                let cached = group_entry
+                let hit = group_entry
                     .get(&file_key)
-                    .filter(|e| e.size == *size && e.mtime_ms == *mtime_ms)
-                    .cloned();
-                let entry = match cached {
-                    Some(entry) => entry,
-                    None => {
-                        let entry =
-                            parse_file_entry_fast(path, &fallback_project, *size, *mtime_ms);
-                        group_entry.insert(file_key, entry.clone());
-                        dirty = true;
-                        entry
-                    }
-                };
-                apply_cached_entry(
-                    &entry,
-                    &session_id,
-                    &fallback_project,
-                    cutoff,
-                    detail,
-                    &mut collector,
-                    &mut seen,
-                );
+                    .is_some_and(|e| e.size == *size && e.mtime_ns == *mtime_ns);
+                if !hit {
+                    let entry = parse_file_entry_fast(path, &fallback_project, *size, *mtime_ns);
+                    group_entry.insert(file_key.clone(), entry);
+                    dirty = true;
+                }
+                if let Some(entry) = group_entry.get(&file_key) {
+                    apply_cached_entry(
+                        entry,
+                        &session_id,
+                        &fallback_project,
+                        cutoff,
+                        detail,
+                        &mut collector,
+                        &mut seen,
+                    );
+                }
                 continue;
             }
 
@@ -2471,6 +2515,10 @@ mod tests {
             let now = crate::modules::config::now_ms();
             // 构造 >= 64KB 的有效 JSONL（usage 行 + 大量无 usage 的填充行 + 标题行）
             let mut content = String::from("{\"aiTitle\":\"大文件测试会话\"}\n");
+            // 损坏的普通行（空行 + 截断对象）：旧逐行解析会计入 parseErrors，
+            // fast 预过滤路径也必须保持同样的解析错误计数。
+            content.push('\n');
+            content.push_str("{\"broken\":\n");
             for i in 0..4000u64 {
                 content.push_str(&format!(
                     "{{\"type\":\"text\",\"pad\":\"{}\",\"text\":\"abcdefgh\"}}\n",
@@ -2486,12 +2534,18 @@ mod tests {
             assert!(content.len() > TOKEN_CACHE_MIN_FILE_SIZE as usize);
             std::fs::write(&file, &content).unwrap();
 
+            assert!(
+                token_cache_file_path().starts_with(std::env::temp_dir()),
+                "测试缓存文件必须隔离到临时目录，不能写入用户 ~/.wb-switch 缓存"
+            );
             let name = format!("cache-test-{}", uuid::Uuid::new_v4().simple());
             let first = source(root.clone(), &name, None, true);
             let second = source(root.clone(), &name, None, true);
             // 两次（第二次走缓存回放）除 generated 无关字段外必须完全一致
             assert_eq!(first, second);
             assert_eq!(first["summary"]["records"], 80);
+            assert_eq!(first["parseErrors"], 2, "空行与截断行必须计入解析错误");
+            assert_eq!(second["parseErrors"], 2, "缓存回放必须保留解析错误计数");
 
             // 追加新的 usage 行（改变文件 size）必须触发重新解析并反映新值
             let mut extra = content.clone();
@@ -2508,10 +2562,11 @@ mod tests {
                 500
             );
 
-            // 清理缓存组，避免测试缓存残留写回磁盘影响后续运行
+            // 清理缓存组与测试专用临时缓存文件，避免残留影响后续运行
             if let Ok(mut guard) = token_disk_cache().lock() {
                 guard.groups.remove(&name);
             }
+            let _ = std::fs::remove_file(token_cache_file_path());
             let _ = std::fs::remove_dir_all(&root);
         }
     }

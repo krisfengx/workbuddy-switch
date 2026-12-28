@@ -160,7 +160,12 @@ export function SessionTreeList({
   /** 已注册空间目录：用于补全「暂无任务」的空分组（切号弹窗传，会话管理页不传即不变）。 */
   spaceFolders?: string[];
   /** 空分组的勾选集合与切换回调（传入时空分组提供勾选框，可勾选复制空间本身）。 */
-  emptySpaceSelection?: { selected: Set<string>; onToggle: (key: string) => void };
+  emptySpaceSelection?: {
+    selected: Set<string>;
+    onToggle: (key: string) => void;
+    /** 分组头全选/取消时批量设置空分组；缺省时退化为逐个 onToggle。 */
+    onSetSelected?: (keys: string[], checked: boolean) => void;
+  };
   selected: Set<string>;
   /** 展开的节点：任务 / 空间 / 文件夹 key。 */
   expanded: Set<string>;
@@ -193,14 +198,45 @@ export function SessionTreeList({
     <div className={className}>
       {tree.map((kind) => {
         const kindOpen = expanded.has(kind.key);
-        const kindSel = selectionState(kind.sessions, selected);
+        // 空空间分组（暂无任务）的勾选状态保存在 emptySpaceSelection 中，分组头的
+        // 全选/半选必须一并统计，否则只有空空间时全选框永远无效、混合选择时状态也不一致。
+        const emptyFolders = emptySpaceSelection
+          ? (kind.folders ?? []).filter((folder) => folder.sessions.length === 0)
+          : [];
+        const emptySelectedCount = emptySpaceSelection
+          ? emptyFolders.filter((folder) => emptySpaceSelection.selected.has(folder.key))
+              .length
+          : 0;
+        const selectedSessionCount = kind.sessions.filter((s) => selected.has(s.id)).length;
+        const selectableCount = kind.sessions.length + emptyFolders.length;
+        const selectedCount = selectedSessionCount + emptySelectedCount;
+        const kindAllOn = selectableCount > 0 && selectedCount === selectableCount;
+        const kindSomeOn = selectedCount > 0 && selectedCount < selectableCount;
+        const toggleKind = () => {
+          const shouldSelect = !kindAllOn;
+          for (const session of kind.sessions) {
+            if (selected.has(session.id) !== shouldSelect) onToggleSession(session.id);
+          }
+          if (emptySpaceSelection && emptyFolders.length > 0) {
+            const keys = emptyFolders.map((folder) => folder.key);
+            if (emptySpaceSelection.onSetSelected) {
+              emptySpaceSelection.onSetSelected(keys, shouldSelect);
+            } else {
+              for (const key of keys) {
+                if (emptySpaceSelection.selected.has(key) !== shouldSelect) {
+                  emptySpaceSelection.onToggle(key);
+                }
+              }
+            }
+          }
+        };
         return (
           <div key={kind.key} className="mb-0.5">
             <div className="sticky top-0 z-10 flex items-center gap-1.5 rounded-md bg-background px-1.5 py-1">
               <TreeCheckbox
-                allOn={kindSel.allOn}
-                someOn={kindSel.someOn}
-                onChange={() => onToggleGroup(kind.sessions.map((s) => s.id))}
+                allOn={kindAllOn}
+                someOn={kindSomeOn}
+                onChange={toggleKind}
                 ariaLabel={`选择${kind.label}`}
               />
               <button

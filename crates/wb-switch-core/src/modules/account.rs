@@ -26,7 +26,9 @@ fn has_unexpired_plain_token(acc: &Value) -> bool {
     if s.trim().is_empty() {
         return false;
     }
-    match acc.get("expiresAt").and_then(|v| v.as_i64()) {
+    // expiresAt 兼容历史秒级时间戳（norm_ts 统一换算成毫秒）；直接与 now_ms() 比较会把
+    // 秒级值误判为已过期，导致自动 importLocal 时加密信封覆盖仍有效的明文 token。
+    match crate::modules::config::norm_ts(acc.get("expiresAt")) {
         Some(exp) => exp > now_ms(),
         None => true,
     }
@@ -770,6 +772,32 @@ mod tests {
         assert_eq!(saved["access_token"], "plain-token");
         assert_eq!(saved["refresh_token"], "plain-refresh");
         assert_eq!(saved["nickname"], "明文昵称");
+    }
+
+    #[test]
+    fn envelope_reimport_keeps_plain_token_with_legacy_second_expires_at() {
+        let now_sec = crate::modules::config::now_ms() / 1000;
+        let mut accounts = vec![json!({
+            "id": "a-1",
+            "uid": "uid-1",
+            "access_token": "plain-token",
+            "refresh_token": "plain-refresh",
+            // 历史数据：expiresAt 是秒级时间戳（10 位），直接与毫秒 now_ms() 比较会被误判过期。
+            "expiresAt": now_sec + 86_400_i64,
+        })];
+        let collected = json!({
+            "uid": "uid-1",
+            "access_token": {"$wbEncrypted": 1, "envelope": "a"},
+            "refresh_token": {"$wbEncrypted": 1, "envelope": "r"},
+        });
+        let saved = upsert_collected_account(&mut accounts, collected);
+
+        assert_eq!(accounts.len(), 1);
+        assert_eq!(
+            saved["access_token"], "plain-token",
+            "秒级 expiresAt 未过期时，加密信封不得覆盖明文 token"
+        );
+        assert_eq!(saved["refresh_token"], "plain-refresh");
     }
 
     #[test]
