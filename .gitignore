@@ -34,7 +34,6 @@ video/
 
 # Editor directories and files
 .vscode/*
-!.vscode/extensions.json
 .idea
 .DS_Store
 *.suo
@@ -59,3 +58,26 @@ npm/platform/*/bin/
 # Python bytecode
 __pycache__/
 *.pyc
+
+# 本地开发脚本与本机工具链配置（不进版本库）
+/dev-local.bat
+/.cargo/config.toml
+/src-tauri/Cargo.lock
+
+# 图标设计草稿与桌面构建不需要的移动端/商店图标
+/src-tauri/icons/generated/
+/src-tauri/icons/android/
+/src-tauri/icons/ios/
+/src-tauri/icons/Square*Logo.png
+/src-tauri/icons/StoreLogo.png
+
+# 未被引用的模板与备用图片素材
+/public/tauri.svg
+/public/vite.svg
+/src/assets/react.svg
+/docs/images/accounts-overview-dark.png
+/docs/images/accounts-overview-light.png
+/docs/images/credit-statistics-dark.png
+/docs/images/credit-statistics-light.png
+/docs/images/workbuddy-switch-accounts-redacted.png
+/docs/images/workbuddy-switch-rotate-redacted.png
