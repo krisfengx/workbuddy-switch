@@ -548,6 +548,8 @@ export function switchAccount(args: {
   copySessionIds?: string[];
   syncSelections?: SessionSyncSelection[];
   copySpaceFolders?: string[];
+  /** 复制/同步的显式来源账号 id（跨档时传当前登录账号；不传则用目标档当前登录账号）。 */
+  copySourceAccountId?: string;
 }): Promise<SwitchResult> {
   return call("switch_account", args as unknown as Record<string, unknown>);
 }

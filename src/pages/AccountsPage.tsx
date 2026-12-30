@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { toast } from "sonner";
 import {
+  ArrowLeftRight,
   Columns3,
   ExternalLink,
   FileDown,
@@ -15,6 +16,7 @@ import {
 
 import { AccountCard } from "@/components/account-card";
 import { AccountInfoDialog } from "@/components/account-info-dialog";
+import { CrossVariantSwitchDialog } from "@/components/cross-variant-switch-dialog";
 import { JetbrainsSwitchDialog } from "@/components/jetbrains-switch-dialog";
 import { CodebuddyIdeSwitchAccountDialog } from "@/components/codebuddy-ide-switch-account-dialog";
 import { DemoAction } from "@/components/demo-action";
@@ -186,6 +188,12 @@ export default function AccountsPage() {
   const [exportOpen, setExportOpen] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
   const [switchAccount, setSwitchAccount] = useState<AccountMeta | null>(null);
+  /** 切号弹窗打开时的默认 tab：普通切号看关联会话，跨版本入口直接看复制会话。 */
+  const [switchInitialTab, setSwitchInitialTab] = useState<"links" | "copy">("links");
+  /** 跨版本切号入口带入的会话来源账号 id（传 null 时由切号弹窗自动探测）。 */
+  const [forcedSourceAccountId, setForcedSourceAccountId] = useState<string | null>(null);
+  /** 跨版本切号选择目标弹窗（国内版 ↔ 国际版）。 */
+  const [crossSwitchOpen, setCrossSwitchOpen] = useState(false);
   /** 「账号信息」弹框目标账号（查看信息 / 编辑备注 / 选择显示字段）。 */
   const [infoTarget, setInfoTarget] = useState<AccountMeta | null>(null);
   /**
@@ -819,16 +827,29 @@ export default function AccountsPage() {
             <p className="mt-2 text-sm leading-6 text-muted-foreground">
               统一管理 WorkBuddy、CodeBuddy IDE、CodeBuddy CLI 与 VS Code CodeBuddy 插件账号、积分和签到状态。
             </p>
-            <Tabs
-              className="mt-4 gap-0"
-              value={variant}
-              onValueChange={(value) => setVariant(normalizeVariant(value))}
-            >
-              <TabsList aria-label="WorkBuddy 档位">
-                <TabsTrigger value="cn">国内版</TabsTrigger>
-                <TabsTrigger value="ai">国际版</TabsTrigger>
-              </TabsList>
-            </Tabs>
+            <div className="mt-4 flex flex-wrap items-center gap-2">
+              <Tabs
+                className="gap-0"
+                value={variant}
+                onValueChange={(value) => setVariant(normalizeVariant(value))}
+              >
+                <TabsList aria-label="WorkBuddy 档位">
+                  <TabsTrigger value="cn">国内版</TabsTrigger>
+                  <TabsTrigger value="ai">国际版</TabsTrigger>
+                </TabsList>
+              </Tabs>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="h-9"
+                onClick={() => setCrossSwitchOpen(true)}
+                title="从当前登录档位切换到另一档（国内版 ↔ 国际版）账号，可顺带跨版本复制会话"
+              >
+                <ArrowLeftRight />
+                跨版本切号
+              </Button>
+            </div>
           </div>
           <div className="flex shrink-0 items-center gap-4 pt-1">
             <div className="flex items-center gap-2.5">
@@ -1094,7 +1115,11 @@ export default function AccountsPage() {
                 account={a}
                 compact={compact}
                 onDelete={onDelete}
-                onSwitch={setSwitchAccount}
+                onSwitch={(account) => {
+                  setSwitchInitialTab("links");
+                  setForcedSourceAccountId(null);
+                  setSwitchAccount(account);
+                }}
                 onShowInfo={setInfoTarget}
                 onCheckin={checkinAvailable ? onCheckin : undefined}
                 onRefresh={onRefresh}
@@ -1155,10 +1180,22 @@ export default function AccountsPage() {
           if (!o) setSwitchAccount(null);
         }}
         account={switchAccount}
+        initialTab={switchInitialTab}
+        forcedSourceAccountId={forcedSourceAccountId}
         onDone={() => {
           void fetchAll();
           void refreshCodebuddyCliStatus();
           void refreshCodebuddyCnIdeStatus();
+        }}
+      />
+      <CrossVariantSwitchDialog
+        open={crossSwitchOpen}
+        onOpenChange={setCrossSwitchOpen}
+        onSelect={(target, sourceAccountId) => {
+          setCrossSwitchOpen(false);
+          setSwitchInitialTab("copy");
+          setForcedSourceAccountId(sourceAccountId);
+          setSwitchAccount(target);
         }}
       />
       <AccountInfoDialog

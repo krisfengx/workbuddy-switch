@@ -279,6 +279,7 @@ async fn api_status(RawQuery(query): RawQuery) -> Response {
     });
     json_ok(json!({
         "running": cached_workbuddy_running(variant),
+        "foreground": process::foreground_workbuddy_variant() == Some(variant),
         "authFile": auth_file::auth_file_path(variant).to_string_lossy(),
         "current": current,
         "appPath": auth_file::workbuddy_app_path(variant).to_string_lossy(),
@@ -844,6 +845,13 @@ async fn api_switch(Json(body): Json<Value>) -> Response {
                 .collect()
         })
         .unwrap_or_default();
+    // 跨档复制/同步的显式来源账号 id；不传时沿用「目标档当前登录账号」。
+    let copy_source_account_id = body
+        .get("copySourceAccountId")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(String::from);
     // 同步选择与桌面端同形（[{groupId, previewToken, mode}]），形状由 core 校验。
     let sync_selections = match session::parse_sync_selections(body.get("syncSelections")) {
         Ok(selections) => selections,
@@ -872,6 +880,7 @@ async fn api_switch(Json(body): Json<Value>) -> Response {
             &copy_ids,
             &sync_selections,
             &copy_space_folders,
+            copy_source_account_id.as_deref(),
         )
     })
     .await;

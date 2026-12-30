@@ -29,8 +29,13 @@ import type {
 export type { SessionLinksMeta };
 
 interface Props {
-  /** 目标账号（来源账号身份由后端从该档位登录态读取，前端不传） */
+  /** 目标账号（同档时来源账号身份由后端从该档位登录态读取，前端不传） */
   account: AccountMeta | null;
+  /**
+   * 跨档时的显式来源账号 id（例如当前登录的国内版账号）。
+   * 传入后改用 `sessionLinksPreviewCross` 按成员各自档位预览；不传则保持同档登录态预览。
+   */
+  sourceAccountId?: string;
   /** 弹窗是否打开：打开时拉取预览，关闭时取消回写 */
   open: boolean;
   /** 切换进行中：禁止继续交互 */
@@ -50,7 +55,7 @@ interface Props {
  * - 错误与存储不可用由父组件在 tab 之上常驻提示，本组件只保留对应的空态与重试入口。
  * - 展示件与勾选逻辑与 VS Code 插件侧共用（`session-link-shared.tsx`）。
  */
-export function SessionSyncSection({ account, open, disabled, onChange, onMetaChange }: Props) {
+export function SessionSyncSection({ account, sourceAccountId, open, disabled, onChange, onMetaChange }: Props) {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [preview, setPreview] = useState<SessionLinksPreview | null>(null);
@@ -71,8 +76,10 @@ export function SessionSyncSection({ account, open, disabled, onChange, onMetaCh
     setPreview(null);
     setChecked(new Set());
     onChange({ selections: [], groups: [] });
-    api
-      .sessionLinksPreview(accountId, variant)
+    const previewRequest = sourceAccountId
+      ? api.sessionLinksPreviewCross(sourceAccountId, accountId)
+      : api.sessionLinksPreview(accountId, variant);
+    previewRequest
       .then((res) => {
         if (cancelled) return;
         setPreview(res);
@@ -98,9 +105,9 @@ export function SessionSyncSection({ account, open, disabled, onChange, onMetaCh
     return () => {
       cancelled = true;
     };
-    // 预览拉取只看「弹窗开关 / 目标账号 / 手动重试」；onChange 只做状态回写，
+    // 预览拉取只看「弹窗开关 / 目标账号 / 来源账号 / 手动重试」；onChange 只做状态回写，
     // 不进依赖，否则父组件每次重渲染都会重新拉预览。
-  }, [open, accountId, variant, reloadToken]);
+  }, [open, accountId, variant, sourceAccountId, reloadToken]);
 
   const groups = preview?.groups ?? [];
   // 国际版能力判定不通过：整块不可用（后端执行时仍会强制检查能力）。

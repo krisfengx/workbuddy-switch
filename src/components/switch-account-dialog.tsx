@@ -18,16 +18,19 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { SessionSyncSection, type SessionLinksMeta } from "@/components/session-sync-section";
+import { LinksSkeleton } from "@/components/session-link-shared";
 import { SessionTreeList } from "@/components/session-tree";
 import * as api from "@/lib/api";
 import { displayName } from "@/lib/account-display";
-import { accountVariant, variantAppName } from "@/lib/variant";
+import { accountVariant, variantAppName, variantLabel } from "@/lib/variant";
+import { useAccountsStore } from "@/stores/accounts";
 import type {
   AccountMeta,
   Session,
   SessionLinkPreviewGroup,
   SessionSyncSelection,
   TemporaryFileInfo,
+  WbVariant,
 } from "@/lib/types";
 
 interface Props {
@@ -35,9 +38,23 @@ interface Props {
   onOpenChange: (open: boolean) => void;
   /** 目标账号 */
   account: AccountMeta | null;
+  /** 打开时默认展示的 tab；缺省「关联会话」。跨版本切号入口传「复制会话」更直接。 */
+  initialTab?: "links" | "copy";
+  /** 从「跨版本切号」入口带入的会话来源账号 id（优先于自动探测） */
+  forcedSourceAccountId?: string | null;
   /** 切换完成后刷新列表 */
   onDone?: () => void;
 }
+
+/** 切号弹窗可选的来源账号（两档当前登录账号，排除目标账号本身）。 */
+type SourceOption = {
+  variant: WbVariant;
+  uid: string;
+  accountId: string | null;
+  name: string;
+  running: boolean;
+  foreground: boolean;
+};
 
 /** 设计稿的 tab 样式：下划线指示 + 可选计数徽标。 */
 const TAB_TRIGGER_CLASS =
@@ -79,7 +96,14 @@ function dedupeTemporaryFiles(items: TemporaryFileInfo[]): TemporaryFileInfo[] {
 }
 
 /** 切换账号弹窗：可勾选当前账号的会话复制到目标账号（路径 B）。 */
-export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Props) {
+export function SwitchAccountDialog({
+  open,
+  onOpenChange,
+  account,
+  initialTab,
+  forcedSourceAccountId,
+  onDone,
+}: Props) {
   const [sessions, setSessions] = useState<Session[]>([]);
   const [loadingSessions, setLoadingSessions] = useState(false);
   const [selected, setSelected] = useState<Set<string>>(new Set());
@@ -99,9 +123,23 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
   const [hotSwitch, setHotSwitch] = useState(true);
   const [spaceFolders, setSpaceFolders] = useState<string[]>([]);
   const [selectedSpaces, setSelectedSpaces] = useState<Set<string>>(new Set());
+  /** 复制/同步来源档位：同档切号=目标档；跨档切号=另一档当前登录账号；null=加载中。 */
+  const [sourceVariant, setSourceVariant] = useState<WbVariant | null>(null);
+  /** 来源账号在账号库中的 id（跨档复制/同步必须显式传给后端）。 */
+  const [sourceAccountId, setSourceAccountId] = useState<string | null>(null);
+  /** 来源账号展示名（跨档提示文案用）。 */
+  const [sourceLabel, setSourceLabel] = useState("");
+  /** 可选的来源账号（两档当前登录账号 + 入口带入的来源账号）；可手动切换。 */
+  const [sourceOptions, setSourceOptions] = useState<SourceOption[]>([]);
+  /** 两档当前登录 uid（用于判断来源账号是否就是当前登录账号，决定读取方式）。 */
+  const [currentUidByVariant, setCurrentUidByVariant] = useState<Record<WbVariant, string | null>>({
+    cn: null,
+    ai: null,
+  });
 
   const variant = accountVariant(account);
   const accountId = account?.id;
+  const crossVariant = sourceVariant !== null && sourceVariant !== variant;
 
   // 监听后端切换进度：桌面端走 Tauri 事件，webui 走 HTTP 轮询
   useEffect(() => {
@@ -124,6 +162,60 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
     };
   }, []);
 
+  /** 切换到指定来源账号：按账号身份读取其会话（不依赖当前登录态）并清空旧勾选。 */
+  async function applySource(
+    option: SourceOption,
+    uidByVariant: Record<WbVariant, string | null>,
+    isCancelled?: () => boolean,
+  ) {
+    const isCurrentLogin = uidByVariant[option.variant] === option.uid;
+    let sessions: Session[] = [];
+    let spaceFolders: string[] = [];
+    if (isCurrentLogin) {
+      const list = await api.listSessions(option.variant);
+      sessions = list.sessions;
+      spaceFolders = list.spaceFolders ?? [];
+    } else if (option.accountId) {
+      // 非当前登录的账号：按账号 uid 直接读取其档位数据根，实现会话跨版本 / 跨账号互通。
+      const list = await api.listAccountSessions(option.accountId, "workbuddy");
+      sessions = list.sessions.map((item) => ({ ...item, cwd: item.cwd ?? "" })) as Session[];
+    }
+    if (isCancelled?.()) return;
+    const cross = option.variant !== variant;
+    setSourceVariant(option.variant);
+    setSourceAccountId(option.accountId);
+    setSourceLabel(option.name);
+    setCurrentUid(option.uid);
+    setSessions(sessions);
+    // 有空间分组的当前登录账号来源（含跨版本）：保留「暂无任务」空分组并允许勾选复制；
+    // 非当前登录账号来源没有空间分组列表接口，只能展示会话。
+    setSpaceFolders(isCurrentLogin ? spaceFolders : []);
+    setSelected(new Set());
+    setSelectedSpaces(new Set());
+    setExpanded(new Set());
+    setSyncSelections([]);
+    setSyncGroups([]);
+    setLinksMeta(null);
+    // 跨版本切号默认走重启模式：需要关闭并启动目标档客户端，热切换只写登录态文件
+    // 不会启动另一档客户端，容易让用户以为没有切换成功。用户仍可手动打开热切换。
+    setHotSwitch(!cross);
+  }
+
+  /** 用户手动切换来源账号。 */
+  async function switchSource(option: SourceOption) {
+    if (busy || loadingSessions) return;
+    if (option.variant === sourceVariant && option.uid === currentUid) return;
+    setLoadingSessions(true);
+    setError("");
+    try {
+      await applySource(option, currentUidByVariant);
+    } catch (e) {
+      setError(api.asError(e));
+    } finally {
+      setLoadingSessions(false);
+    }
+  }
+
   // 立即打开弹框；首次绘制前重置旧内容，两个 tab 各自加载数据。
   useLayoutEffect(() => {
     if (!open || !accountId) return;
@@ -136,27 +228,106 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
     setSessions([]);
     setSpaceFolders([]);
     setCurrentUid(null);
+    setSourceVariant(null);
+    setSourceAccountId(null);
+    setSourceLabel("");
+    setSourceOptions([]);
     setSyncSelections([]);
     setSyncGroups([]);
     setLinksMeta(null);
-    setTab("links");
+    setTab(initialTab ?? "links");
+    setHotSwitch(true);
     setLoadingSessions(true);
-    void api.listSessions(variant)
-      .then((res) => {
+    const otherVariant: WbVariant = variant === "ai" ? "cn" : "ai";
+    void (async () => {
+      try {
+        // 来源选择：列出两档当前登录账号（以及入口带入的来源账号），排除目标账号本身。
+        // 默认优先入口带入的来源；其次「前台 / 最靠前 WorkBuddy 窗口」所在档位；
+        // 再次正在运行的档位（同档切号优先目标档）；最后任一有登录态的档位。
+        const [targetStatus, otherStatus] = await Promise.all([
+          api.getStatus(variant).catch(() => null),
+          api.getStatus(otherVariant).catch(() => null),
+        ]);
         if (cancelled) return;
-        setSessions(res.sessions);
-        setSpaceFolders(res.spaceFolders ?? []);
-        setCurrentUid(res.current);
-      })
-      .catch((e) => {
+        const uidByVariant: Record<WbVariant, string | null> =
+          variant === "cn"
+            ? {
+                cn: targetStatus?.current?.uid ?? null,
+                ai: otherStatus?.current?.uid ?? null,
+              }
+            : {
+                cn: otherStatus?.current?.uid ?? null,
+                ai: targetStatus?.current?.uid ?? null,
+              };
+        setCurrentUidByVariant(uidByVariant);
+        const stored = useAccountsStore.getState().accounts;
+        const accounts = stored.length > 0 ? stored : (await api.getAccounts()).accounts;
+        if (cancelled) return;
+        const options: SourceOption[] = [];
+        for (const [optionVariant, status] of [
+          [variant, targetStatus],
+          [otherVariant, otherStatus],
+        ] as const) {
+          const uid = status?.current?.uid ?? null;
+          if (!uid || uid === (account?.uid ?? null)) continue;
+          const matched = accounts.find((item) => item.uid === uid) ?? null;
+          options.push({
+            variant: optionVariant,
+            uid,
+            accountId: matched?.id ?? null,
+            name: matched ? displayName(matched) : uid,
+            running: Boolean(status?.running),
+            foreground: Boolean(status?.foreground),
+          });
+        }
+        // 跨版本切号入口指定的来源账号：即使它不是当前登录账号也加入可选项。
+        const forced = forcedSourceAccountId
+          ? (accounts.find((item) => item.id === forcedSourceAccountId) ?? null)
+          : null;
+        if (forced?.uid && forced.uid !== (account?.uid ?? null)) {
+          const forcedVariant = accountVariant(forced);
+          if (!options.some((o) => o.uid === forced.uid && o.variant === forcedVariant)) {
+            const status = forcedVariant === variant ? targetStatus : otherStatus;
+            options.push({
+              variant: forcedVariant,
+              uid: forced.uid,
+              accountId: forced.id,
+              name: displayName(forced),
+              running: Boolean(status?.running),
+              foreground: Boolean(status?.foreground),
+            });
+          }
+        }
+        setSourceOptions(options);
+        const chosen =
+          (forcedSourceAccountId
+            ? options.find((option) => option.accountId === forcedSourceAccountId)
+            : null) ??
+          options.find((option) => option.foreground) ??
+          options.find((option) => option.running && option.variant === variant) ??
+          options.find((option) => option.running) ??
+          options.find((option) => option.variant === variant) ??
+          options[0] ??
+          null;
+        if (!chosen) {
+          setSourceVariant(variant);
+          setSourceAccountId(null);
+          setSourceLabel("");
+          setCurrentUid(null);
+          setSessions([]);
+          setSpaceFolders([]);
+          return;
+        }
+        await applySource(chosen, uidByVariant, () => cancelled);
+      } catch (e) {
         if (!cancelled) setError(api.asError(e));
-      })
-      .finally(() => {
+      } finally {
         if (!cancelled) setLoadingSessions(false);
-      });
+      }
+    })();
     // 关闭时只取消回写，保留内容到退出动画结束。
     return () => { cancelled = true; };
-  }, [open, accountId, variant]);
+  }, [open, accountId, variant, account?.uid, initialTab, forcedSourceAccountId]);
 
   function toggleSession(id: string) {
     setSelected((prev) => {
@@ -208,11 +379,18 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
 
   async function doSwitch() {
     if (!account) return;
+    const requestedCopy = selected.size > 0;
+    const requestedSync = syncSelections.length > 0;
+    // 复制/同步把来源账号 id 传给后端（走 copy_sessions_cross / sync_sessions_cross，
+    // 源档只读、目标档写入，同档 / 跨档均支持）；登录态仍按目标账号自身档位写入。
+    // 来源账号不在账号库里时无法执行，提前给出可读错误。
+    if ((requestedCopy || requestedSync) && !sourceAccountId) {
+      setError("会话来源账号不在账号库中，无法复制或同步；请先在账号页导入该账号");
+      return;
+    }
     setBusy(true);
     setProgress("正在切换账号…");
     setError("");
-    const requestedCopy = selected.size > 0;
-    const requestedSync = syncSelections.length > 0;
     const useHotSwitch =
       hotSwitch && selected.size === 0 && requestedSync === false && selectedSpaces.size === 0;
     try {
@@ -224,6 +402,10 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
         syncSelections: !useHotSwitch && requestedSync ? syncSelections : undefined,
         copySpaceFolders:
           !useHotSwitch && selectedSpaces.size > 0 ? [...selectedSpaces] : undefined,
+        copySourceAccountId:
+          !useHotSwitch && (requestedCopy || requestedSync) && sourceAccountId
+            ? sourceAccountId
+            : undefined,
       });
       const nickname = displayName(account);
       const parts: string[] = [];
@@ -424,15 +606,17 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
       ? `其中 ${overwriteCount} 个会替换目标账号的完整内容`
       : canHotSwitch && hotSwitch
         ? "热切换：不重启客户端，仅写入登录态"
-        : selectedSpaces.size > 0 && copyCount === 0 && syncCount === 0
-          ? `将复制 ${selectedSpaces.size} 个空间分组（不含任务）`
-          : copyCount === 0 && syncCount === 0
-            ? "未选择复制或同步会话"
-            : copyCount === 0
-              ? "未选择复制会话"
-              : syncCount === 0
-                ? "未选择同步会话"
-                : null;
+        : canHotSwitch && !hotSwitch
+          ? "将关闭并启动目标档客户端完成切换"
+          : selectedSpaces.size > 0 && copyCount === 0 && syncCount === 0
+            ? `将复制 ${selectedSpaces.size} 个空间分组（不含任务）`
+            : copyCount === 0 && syncCount === 0
+              ? "未选择复制或同步会话"
+              : copyCount === 0
+                ? "未选择复制会话"
+                : syncCount === 0
+                  ? "未选择同步会话"
+                  : null;
   const needsPermission = error.includes("无权限");
   // 复制会话只列出磁盘上有 .jsonl 正文（hasHistory）的会话；无正文的预热空壳/草稿没有可复制内容。
   const copyableSessions = sessions.filter((s) => s.hasHistory);
@@ -440,17 +624,27 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
   // SessionTreeList 显示「暂无任务」并允许勾选复制空间，不能提前落到空提示。
   const hasCopyableContent = copyableSessions.length > 0 || spaceFolders.length > 0;
   const sessionsEmpty = !loadingSessions && !hasCopyableContent;
+  // 跨档时来源是另一档当前登录账号（例如当前登录的国内版账号），提示里点明是谁，
+  // 避免用户误以为复制的是目标档残留登录态的会话。
+  // 来源可能是当前登录账号，也可能是从跨版本入口指定的其他账号，提示里明确点名是谁。
+  const sourceWho = sourceLabel
+    ? `${variantLabel(sourceVariant ?? variant)}账号「${sourceLabel}」`
+    : crossVariant
+      ? `当前登录的${variantLabel(sourceVariant ?? variant)}账号`
+      : "当前账号";
   const copyHint = loadingSessions
     ? "正在加载会话…"
     : error && sessionsEmpty
       ? "无法加载会话列表，暂不能复制"
       : sessionsEmpty
         ? currentUid
-          ? "当前账号暂无会话，无法复制"
+          ? `${sourceWho}暂无会话，无法复制`
           : "未检测到当前登录账号，无法列出会话"
         : copyableSessions.length === 0
-          ? "当前账号暂无可复制会话，可勾选下方空间分组复制到目标账号"
-          : "把当前账号勾选的会话复制给目标账号（复制后归属目标账号）；已经复制过的不会重复复制";
+          ? `${sourceWho}暂无可复制会话，可勾选下方空间分组复制到目标账号`
+          : crossVariant
+            ? `跨版本复制：把${sourceWho}勾选的会话复制给目标账号（复制后归属目标账号）；已经复制过的不会重复复制`
+            : `把${sourceWho}勾选的会话复制给目标账号（复制后归属目标账号）；已经复制过的不会重复复制`;
 
   // 关联 tab 不可用（国际版能力判定不通过）时回落到复制会话，避免停在空 tab。
   useEffect(() => {
@@ -487,7 +681,7 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
         <p
           className={`flex items-center justify-center px-3 text-center text-sm text-muted-foreground ${LIST_MIN_H}`}
         >
-          {currentUid ? "当前账号暂无可复制内容的会话" : "未检测到当前登录账号，无法列出会话"}
+          {currentUid ? `${sourceWho}暂无可复制内容的会话` : "未检测到当前登录账号，无法列出会话"}
         </p>
       ) : (
         <SessionTreeList
@@ -610,6 +804,34 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
             </Alert>
           )}
 
+          {sourceOptions.length > 0 && (
+            <div className="flex min-w-0 shrink-0 flex-wrap items-center gap-2 rounded-md border bg-muted/25 px-3 py-2">
+              <span className="shrink-0 text-xs text-muted-foreground">会话来源</span>
+              {sourceOptions.map((option) => {
+                const active = sourceVariant === option.variant && currentUid === option.uid;
+                return (
+                  <Button
+                    key={`${option.variant}:${option.uid}`}
+                    type="button"
+                    size="sm"
+                    variant={active ? "default" : "outline"}
+                    className="h-7 min-w-0 gap-1 text-xs"
+                    disabled={busy || loadingSessions}
+                    onClick={() => void switchSource(option)}
+                    title={`使用${variantLabel(option.variant)}账号「${option.name}」作为会话复制/同步来源（登录态仍按目标账号所属版本生效）`}
+                  >
+                    <span className="max-w-[14rem] truncate">
+                      {variantLabel(option.variant)} · {option.name}
+                    </span>
+                  </Button>
+                );
+              })}
+              <span className="shrink-0 text-xs text-muted-foreground">
+                {crossVariant ? "跨版本复制 · 登录按目标版本" : "同版本复制"}
+              </span>
+            </div>
+          )}
+
           {linksAvailable ? (
             <Tabs
               value={tab}
@@ -632,16 +854,21 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
                 forceMount
                 className="min-h-0 overflow-y-auto data-[state=inactive]:hidden data-[state=active]:animate-in data-[state=active]:fade-in-0 data-[state=active]:duration-150"
               >
-                <SessionSyncSection
-                  open={open}
-                  account={account}
-                  disabled={busy}
-                  onChange={(state) => {
-                    setSyncSelections(state.selections);
-                    setSyncGroups(state.groups);
-                  }}
-                  onMetaChange={setLinksMeta}
-                />
+                {sourceVariant !== null ? (
+                  <SessionSyncSection
+                    open={open}
+                    account={account}
+                    sourceAccountId={sourceAccountId ?? ""}
+                    disabled={busy}
+                    onChange={(state) => {
+                      setSyncSelections(state.selections);
+                      setSyncGroups(state.groups);
+                    }}
+                    onMetaChange={setLinksMeta}
+                  />
+                ) : (
+                  <LinksSkeleton />
+                )}
               </TabsContent>
               <TabsContent
                 value="copy"

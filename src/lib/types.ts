@@ -41,6 +41,8 @@ export interface AccountMeta {
 
 export interface AppStatus {
   running: boolean;
+  /** 该档位是否是当前前台 / 最靠前的 WorkBuddy 客户端（仅 Windows 可判定）。 */
+  foreground?: boolean;
   authFile: string;
   current: {
     uid: string | null;

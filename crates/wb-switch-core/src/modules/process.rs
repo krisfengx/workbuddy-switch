@@ -1069,6 +1069,99 @@ fn launch_workbuddy_macos(
 }
 
 /// WorkBuddy 是否在运行（按档位判定，两档位互不命中）。
+/// 当前前台 / 最靠前的 WorkBuddy 客户端档位（仅 Windows 能判定；其它平台返回 None）。
+///
+/// 两档客户端同时运行时 `is_workbuddy_running` 都为 true，单靠运行状态无法区分用户
+/// 当前正在用哪一档。这里先看前台窗口；前台是本工具自身等非 WorkBuddy 窗口时，
+/// 按 Z 序找最靠前的可见 WorkBuddy 窗口（即用户最近使用的那个客户端）。
+pub fn foreground_workbuddy_variant() -> Option<WbVariant> {
+    #[cfg(target_os = "windows")]
+    {
+        windows_foreground_workbuddy_variant()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
+}
+
+fn workbuddy_variant_for_image_name(name: &str) -> Option<WbVariant> {
+    WbVariant::ALL
+        .into_iter()
+        .find(|variant| is_workbuddy_image_name(name, *variant))
+}
+
+#[cfg(target_os = "windows")]
+fn windows_process_image_name(pid: u32) -> Option<String> {
+    use windows::Win32::Foundation::{CloseHandle, BOOL};
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, BOOL(0), pid).ok()?;
+        let mut buffer = [0u16; 1024];
+        let mut size = buffer.len() as u32;
+        let result = QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            windows::core::PWSTR(buffer.as_mut_ptr()),
+            &mut size,
+        );
+        let _ = CloseHandle(handle);
+        result.ok()?;
+        Some(String::from_utf16_lossy(&buffer[..size as usize]))
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn windows_variant_for_hwnd(hwnd: windows::Win32::Foundation::HWND) -> Option<WbVariant> {
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+    unsafe {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 {
+            return None;
+        }
+        workbuddy_variant_for_image_name(&windows_process_image_name(pid)?)
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn windows_foreground_workbuddy_variant() -> Option<WbVariant> {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetTopWindow, GetWindow, IsWindowVisible, GW_HWNDNEXT,
+    };
+    unsafe {
+        let foreground = GetForegroundWindow();
+        if !foreground.0.is_null() {
+            if let Some(variant) = windows_variant_for_hwnd(foreground) {
+                return Some(variant);
+            }
+        }
+        // 前台不是 WorkBuddy（例如本工具窗口）：按 Z 序找最靠前的可见 WorkBuddy 窗口。
+        let mut hwnd = match GetTopWindow(HWND(std::ptr::null_mut())) {
+            Ok(h) => h,
+            Err(_) => return None,
+        };
+        let mut inspected = 0usize;
+        while !hwnd.0.is_null() && inspected < 200 {
+            inspected += 1;
+            if IsWindowVisible(hwnd).as_bool() {
+                if let Some(variant) = windows_variant_for_hwnd(hwnd) {
+                    return Some(variant);
+                }
+            }
+            hwnd = match GetWindow(hwnd, GW_HWNDNEXT) {
+                Ok(next) => next,
+                Err(_) => break,
+            };
+        }
+        None
+    }
+}
+
 pub fn is_workbuddy_running(variant: WbVariant) -> bool {
     #[cfg(target_os = "macos")]
     {
@@ -1349,6 +1442,26 @@ fn detached_spawn_launches_child_without_inheriting_console_group() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workbuddy_image_name_maps_to_expected_variant() {
+        assert_eq!(
+            workbuddy_variant_for_image_name(r"C:\Program Files\WorkBuddy\WorkBuddy-app.exe"),
+            Some(WbVariant::Cn)
+        );
+        assert_eq!(
+            workbuddy_variant_for_image_name(r"C:\Program Files\WorkBuddy AI\WorkBuddyAI-app.exe"),
+            Some(WbVariant::Ai)
+        );
+        assert_eq!(
+            workbuddy_variant_for_image_name(r"C:\apps\workbuddy-switch.exe"),
+            None
+        );
+        assert_eq!(
+            workbuddy_variant_for_image_name(r"C:\Program Files\Chrome\chrome.exe"),
+            None
+        );
+    }
 
     #[test]
     fn self_image_names_are_detected() {

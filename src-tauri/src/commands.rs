@@ -18,6 +18,8 @@ use wb_switch_core::modules::{
 #[derive(Serialize)]
 pub struct AppStatus {
     running: bool,
+    /// 该档位是否是当前前台 / 最靠前的 WorkBuddy 客户端（仅 Windows 可判定）。
+    foreground: bool,
     auth_file: String,
     current: Option<Value>,
     app_path: String,
@@ -53,6 +55,7 @@ fn build_app_status(variant: WbVariant) -> AppStatus {
     });
     AppStatus {
         running: process::is_workbuddy_running(variant),
+        foreground: process::foreground_workbuddy_variant() == Some(variant),
         auth_file: auth_file::auth_file_path(variant)
             .to_string_lossy()
             .to_string(),
@@ -582,6 +585,7 @@ pub async fn switch_account(
     copy_session_ids: Option<Vec<String>>,
     sync_selections: Option<Value>,
     copy_space_folders: Option<Vec<String>>,
+    copy_source_account_id: Option<String>,
 ) -> Result<Value, String> {
     if account_id.trim().is_empty() {
         return Err("缺少 accountId".to_string());
@@ -605,6 +609,7 @@ pub async fn switch_account(
             &copy_ids,
             &sync_selections,
             &space_folders,
+            copy_source_account_id.as_deref(),
         )
     })
     .await

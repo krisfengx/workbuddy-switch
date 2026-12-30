@@ -356,6 +356,31 @@ pub fn copy_spaces_for_switch(
     )
 }
 
+/// 跨档 / 显式来源账号的空间分组复制（会话互通的一部分）。
+///
+/// 源空间的 `spaces` / `space_folders` 从源账号所属档位的数据根只读，目标空间写入目标
+/// 账号所属档位的数据根；登录态与会话正文都不受影响，只克隆空间归属结构。
+pub fn copy_spaces_cross(
+    source_acc: &Value,
+    target_acc: &Value,
+    folder_paths: &[String],
+) -> Result<Value, String> {
+    let source_variant = account::variant_of(source_acc);
+    let target_variant = account::variant_of(target_acc);
+    let source_paths = SessionPaths::for_variant(source_variant);
+    let target_paths = SessionPaths::for_variant(target_variant);
+    copy_spaces_cross_at(
+        &source_paths,
+        source_variant,
+        &account_uid(source_acc),
+        &target_paths,
+        target_variant,
+        target_acc,
+        folder_paths,
+        process::is_workbuddy_running,
+    )
+}
+
 fn copy_spaces_for_switch_at(
     paths: &SessionPaths,
     variant: WbVariant,
@@ -363,34 +388,83 @@ fn copy_spaces_for_switch_at(
     folder_paths: &[String],
     is_app_running: impl Fn(WbVariant) -> bool,
 ) -> Result<Value, String> {
+    let source_uid = source_uid_for_paths(paths, variant)
+        .ok_or_else(|| "未读取到本机登录态，无法确定来源账号".to_string())?;
+    copy_spaces_cross_at(
+        paths,
+        variant,
+        &source_uid,
+        paths,
+        variant,
+        target_acc,
+        folder_paths,
+        is_app_running,
+    )
+}
+
+#[allow(clippy::too_many_arguments)] // 双档路径与身份都是显式输入（与 copy_sessions_cross 同口径）
+fn copy_spaces_cross_at(
+    source_paths: &SessionPaths,
+    source_variant: WbVariant,
+    source_uid: &str,
+    target_paths: &SessionPaths,
+    target_variant: WbVariant,
+    target_acc: &Value,
+    folder_paths: &[String],
+    is_app_running: impl Fn(WbVariant) -> bool,
+) -> Result<Value, String> {
     if folder_paths.is_empty() {
         return Ok(json!({ "copied": [], "alreadyPresent": [], "errors": [] }));
     }
-    ensure_session_copy_supported(paths, variant)?;
+    ensure_session_copy_supported(source_paths, source_variant)?;
+    ensure_session_copy_supported(target_paths, target_variant)?;
     let target_uid = account_uid(target_acc);
     if target_uid.is_empty() {
         return Err("目标账号缺少 uid，无法复制空间".to_string());
     }
-    let source_uid = source_uid_for_paths(paths, variant)
-        .ok_or_else(|| "未读取到本机登录态，无法确定来源账号".to_string())?;
-    if source_uid == target_uid {
-        return Err("当前账号与目标账号相同，无需复制空间".to_string());
+    if source_uid.is_empty() {
+        return Err("来源账号缺少 uid，无法复制空间".to_string());
     }
-    if app_running_blocks_target_write(paths, variant, &target_uid, &is_app_running) {
+    if source_uid == target_uid {
+        return Err("来源账号与目标账号相同，无需复制空间".to_string());
+    }
+    if app_running_blocks_target_write(target_paths, target_variant, &target_uid, &is_app_running) {
         return Err(SESSION_COPY_APP_RUNNING.to_string());
     }
-    let db = paths.workbuddy_db();
-    if !db.is_file() {
+    let src_db = source_paths.workbuddy_db();
+    let dst_db = target_paths.workbuddy_db();
+    if !src_db.is_file() || !dst_db.is_file() {
         return Err("会话数据不存在，未复制空间".to_string());
     }
-    let _ops_lock = session_link::try_acquire_variant_ops_lock(paths, variant)?;
-    if app_running_blocks_target_write(paths, variant, &target_uid, &is_app_running) {
+    // 双档操作锁按枚举序（Cn → Ai）获取，与会话复制同顺序，避免死锁。
+    let mut _ops_locks = Vec::new();
+    for variant in WbVariant::ALL {
+        if variant == source_variant {
+            _ops_locks.push(session_link::try_acquire_variant_ops_lock(
+                source_paths,
+                variant,
+            )?);
+        } else if variant == target_variant {
+            _ops_locks.push(session_link::try_acquire_variant_ops_lock(
+                target_paths,
+                variant,
+            )?);
+        }
+    }
+    if app_running_blocks_target_write(target_paths, target_variant, &target_uid, &is_app_running) {
         return Err(SESSION_COPY_APP_RUNNING.to_string());
     }
-    // 写库前备份（与会话复制同规范）；备份失败不执行写入。
-    backup_workbuddy_db(paths, &paths.backup_root())?;
-    let conn = open_db(&db, false).ok_or_else(|| "无法打开会话数据库，未复制空间".to_string())?;
-    if !table_exists(&conn, "spaces") || !table_exists(&conn, "space_folders") {
+    // 写库前备份目标库（与会话复制同规范）；源库只读，不备份。
+    backup_workbuddy_db(target_paths, &target_paths.backup_root())?;
+    let src_conn =
+        open_db(&src_db, true).ok_or_else(|| "无法打开来源会话数据库，未复制空间".to_string())?;
+    let dst_conn =
+        open_db(&dst_db, false).ok_or_else(|| "无法打开目标会话数据库，未复制空间".to_string())?;
+    if !table_exists(&src_conn, "spaces")
+        || !table_exists(&src_conn, "space_folders")
+        || !table_exists(&dst_conn, "spaces")
+        || !table_exists(&dst_conn, "space_folders")
+    {
         return Ok(json!({
             "copied": [],
             "alreadyPresent": [],
@@ -404,10 +478,10 @@ fn copy_spaces_for_switch_at(
             .replace('\\', "/")
             .to_lowercase()
     };
-    let source_spaces = active_spaces_for_user(&conn, &source_uid)?;
+    let source_spaces = active_spaces_for_user(&src_conn, source_uid)?;
     // 记录目标已有的空间 id 集合，用于区分「复用已有」与「本次新建」。
     let before_target_ids: std::collections::HashSet<String> =
-        active_spaces_for_user(&conn, &target_uid)?
+        active_spaces_for_user(&dst_conn, &target_uid)?
             .iter()
             .filter_map(|r| {
                 r.iter()
@@ -446,7 +520,7 @@ fn copy_spaces_for_switch_at(
             }
             field_str("id")
                 .map(|sid| {
-                    read_table_rows_where(&conn, "space_folders", "space_id", sid)
+                    read_table_rows_where(&src_conn, "space_folders", "space_id", sid)
                         .unwrap_or_default()
                         .iter()
                         .any(|fr| {
@@ -472,9 +546,9 @@ fn copy_spaces_for_switch_at(
             errors.push(format!("{label}：源空间缺少 id"));
             continue;
         };
-        let src_folders =
-            read_table_rows_where(&conn, "space_folders", "space_id", src_id).unwrap_or_default();
-        match ensure_space_for_target_account(src_space, &src_folders, &conn, &target_uid) {
+        let src_folders = read_table_rows_where(&src_conn, "space_folders", "space_id", src_id)
+            .unwrap_or_default();
+        match ensure_space_for_target_account(src_space, &src_folders, &dst_conn, &target_uid) {
             Ok(Some(new_space_id)) => {
                 if before_target_ids.contains(&new_space_id) {
                     already_present.push(label);
@@ -7479,6 +7553,88 @@ mod tests {
                 .variant,
             Some(WbVariant::Cn)
         );
+    }
+
+    /// 跨档复制「暂无任务」的已注册空间：只克隆空间归属结构，不伪造会话行，且幂等。
+    #[test]
+    fn cross_space_copy_clones_empty_space_folder_to_other_variant() {
+        let env = CrossEnv::new("cross-empty-space");
+        for variant in [WbVariant::Ai, WbVariant::Cn] {
+            env.create_db(variant, "");
+            let conn = Connection::open(env.paths(variant).workbuddy_db()).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE spaces (id TEXT PRIMARY KEY, user_id TEXT, name TEXT, primary_folder_path TEXT, deleted_at INTEGER);
+                 CREATE TABLE space_folders (space_id TEXT, path TEXT, sort_order INTEGER);",
+            )
+            .unwrap();
+        }
+        {
+            let conn = Connection::open(env.paths(WbVariant::Ai).workbuddy_db()).unwrap();
+            conn.execute_batch(
+                "INSERT INTO spaces VALUES ('s-ai','uid-ai','fork_manager','E:\\ws\\fork_manager',-1);
+                 INSERT INTO space_folders VALUES ('s-ai','E:\\ws\\fork_manager',0);",
+            )
+            .unwrap();
+        }
+        let target = json!({"uid": "uid-cn", "variant": "cn"});
+        let folders = ["E:/ws/fork_manager".to_string()];
+        let first = copy_spaces_cross_at(
+            &env.paths(WbVariant::Ai),
+            WbVariant::Ai,
+            "uid-ai",
+            &env.paths(WbVariant::Cn),
+            WbVariant::Cn,
+            &target,
+            &folders,
+            |_| false,
+        )
+        .unwrap();
+        assert_eq!(first["copied"], json!(["fork_manager"]), "{first}");
+        assert_eq!(first["errors"], json!([]));
+        {
+            let conn = Connection::open(env.paths(WbVariant::Cn).workbuddy_db()).unwrap();
+            let n_spaces: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM spaces WHERE user_id='uid-cn'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let n_folders: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM space_folders sf JOIN spaces s ON s.id=sf.space_id WHERE s.user_id='uid-cn'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let n_sessions: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sessions WHERE user_id='uid-cn'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(n_spaces, 1);
+            assert_eq!(n_folders, 1);
+            assert_eq!(n_sessions, 0, "复制空空间绝不能伪造会话行");
+        }
+        let second = copy_spaces_cross_at(
+            &env.paths(WbVariant::Ai),
+            WbVariant::Ai,
+            "uid-ai",
+            &env.paths(WbVariant::Cn),
+            WbVariant::Cn,
+            &target,
+            &folders,
+            |_| false,
+        )
+        .unwrap();
+        assert_eq!(
+            second["alreadyPresent"],
+            json!(["fork_manager"]),
+            "{second}"
+        );
+        let _ = std::fs::remove_dir_all(&env.root);
     }
 
     /// 同一跨档请求重复执行：第二次复用已有有效副本（alreadyLinked），不写第二个副本。

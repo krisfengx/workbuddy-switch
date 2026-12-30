@@ -138,6 +138,12 @@ fn reject_session_writes_without_restart(
 /// `copy_session_ids` 非空时按路径 B 复制勾选会话（新 id，云端可同步）；
 /// `sync_selections` 非空时把来源账号的新增内容同步到目标账号的关联会话（保留目标
 /// sessionId、标题与自定义标题）。两者共用同一把档位操作锁，顺序执行、不重复写入。
+///
+/// `copy_source_account_id` 是复制/同步的显式来源账号 id：不传时沿用既有行为
+/// （来源 = 目标账号档位的当前登录账号）；传入且与目标账号不同档时，复制走
+/// [`session::copy_sessions_cross`]、同步走 [`session::sync_sessions_cross`]，
+/// 实现国内版 ↔ 国际版跨档复制与同步。
+#[allow(clippy::too_many_arguments)] // 切换动作的显式输入（与 switch_account 命令参数一一对应）
 pub fn switch_account(
     progress_fn: Option<&ProgressFn>,
     account_id: &str,
@@ -146,6 +152,7 @@ pub fn switch_account(
     copy_session_ids: &[String],
     sync_selections: &[SyncSelection],
     copy_space_folders: &[String],
+    copy_source_account_id: Option<&str>,
 ) -> Result<Value, String> {
     let progress = |message: &str| {
         eprintln!("[switch] progress: {message}");
@@ -159,6 +166,16 @@ pub fn switch_account(
         account::find_account(account_id).ok_or_else(|| format!("账号不存在: {account_id}"))?;
     // 档位以账号自身为准：签名里的参数无法表达「用 A 档位操作 B 档位账号」。
     let variant = account::variant_of(&acc);
+    // 显式复制/同步来源账号：传了就必须存在，避免静默退回「目标档当前登录账号」用错来源。
+    let copy_source = match copy_source_account_id
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
+        Some(id) => {
+            Some(account::find_account(id).ok_or_else(|| format!("复制来源账号不存在: {id}"))?)
+        }
+        None => None,
+    };
     let backup = auth_file::backup_auth_file(variant);
 
     let mut copy_report: Option<Value> = None;
@@ -206,62 +223,71 @@ pub fn switch_account(
         };
         if !copy_session_ids.is_empty() {
             progress("正在复制会话到目标账号…");
+            // 显式来源账号（跨档时来自另一档当前登录账号）走 cross 内核：
+            // 源档只读、目标档写入，关联组成员各自记录自己的档位。
+            let copy_result = match copy_source.as_ref() {
+                Some(source) => session::copy_sessions_cross(source, &acc, copy_session_ids),
+                None => session::copy_sessions_for_switch(&acc, copy_session_ids),
+            };
             // 复制失败本身只记进报告、不阻断切换；但若本次留下了未完成的写入，
             // 会在复制与同步都跑完后统一暂停切换与启动（见下方 pending 差集检查）。
-            copy_report = Some(
-                match session::copy_sessions_for_switch(&acc, copy_session_ids) {
-                    Ok(report) => report,
-                    // 档位锁被占用或无法建立互斥：此时可能另有会话写入正在进行，
-                    // 不能当成普通复制失败后继续写认证并启动 App。锁失败文案前缀
-                    // 由 session_link 提供，不在这里嗅探整句错误文案。
-                    Err(error)
-                        if error.starts_with(LOCK_BUSY_MESSAGE_PREFIX)
-                            || error.starts_with(LOCK_UNAVAILABLE_MESSAGE_PREFIX) =>
-                    {
-                        return Err(format!(
-                            "无法独占会话操作（{error}），已暂停切换与启动 WorkBuddy；请稍后重试"
-                        ));
-                    }
-                    Err(error) => json!({"error": error}),
-                },
-            );
+            copy_report = Some(match copy_result {
+                Ok(report) => report,
+                // 档位锁被占用或无法建立互斥：此时可能另有会话写入正在进行，
+                // 不能当成普通复制失败后继续写认证并启动 App。锁失败文案前缀
+                // 由 session_link 提供，不在这里嗅探整句错误文案。
+                Err(error)
+                    if error.starts_with(LOCK_BUSY_MESSAGE_PREFIX)
+                        || error.starts_with(LOCK_UNAVAILABLE_MESSAGE_PREFIX) =>
+                {
+                    return Err(format!(
+                        "无法独占会话操作（{error}），已暂停切换与启动 WorkBuddy；请稍后重试"
+                    ));
+                }
+                Err(error) => json!({"error": error}),
+            });
         }
         if !sync_selections.is_empty() {
             // 同步与复制顺序执行（同一把档位锁），不重复写入。
             progress("正在同步会话到目标账号…");
-            sync_report = Some(
-                match session::sync_sessions_for_switch(&acc, sync_selections) {
-                    Ok(report) => report,
-                    Err(error)
-                        if error.starts_with(LOCK_BUSY_MESSAGE_PREFIX)
-                            || error.starts_with(LOCK_UNAVAILABLE_MESSAGE_PREFIX) =>
-                    {
-                        return Err(format!(
-                            "无法独占会话操作（{error}），已暂停切换与启动 WorkBuddy；请稍后重试"
-                        ));
-                    }
-                    // 同步失败不阻断切换：契约与成功路径同形，错误挂在 errors 里。
-                    Err(error) => json!({
-                        "synced": [],
-                        "skipped": [],
-                        "errors": [{ "error": error }],
-                    }),
-                },
-            );
+            let sync_result = match copy_source.as_ref() {
+                Some(source) => session::sync_sessions_cross(source, &acc, sync_selections),
+                None => session::sync_sessions_for_switch(&acc, sync_selections),
+            };
+            sync_report = Some(match sync_result {
+                Ok(report) => report,
+                Err(error)
+                    if error.starts_with(LOCK_BUSY_MESSAGE_PREFIX)
+                        || error.starts_with(LOCK_UNAVAILABLE_MESSAGE_PREFIX) =>
+                {
+                    return Err(format!(
+                        "无法独占会话操作（{error}），已暂停切换与启动 WorkBuddy；请稍后重试"
+                    ));
+                }
+                // 同步失败不阻断切换：契约与成功路径同形，错误挂在 errors 里。
+                Err(error) => json!({
+                    "synced": [],
+                    "skipped": [],
+                    "errors": [{ "error": error }],
+                }),
+            });
         }
         if share_sessions {
             // 旧的「全体转移」兼容路径（默认关闭），Rust 版暂未实现
             session_report = Some(json!({"error": "share_sessions 兼容路径暂未在 Rust 版实现"}));
         }
         // 勾选的空间分组复制（仅克隆空间结构本身，客户端已关闭，可安全写库）。
+        // 显式来源账号（含跨档）走 copy_spaces_cross；不传来源时保持既有同档入口。
         if !copy_space_folders.is_empty() {
             progress("正在复制所选空间分组…");
-            space_copy_report = Some(
-                match session::copy_spaces_for_switch(&acc, copy_space_folders) {
-                    Ok(report) => report,
-                    Err(error) => json!({ "copied": [], "alreadyPresent": [], "errors": [error] }),
-                },
-            );
+            let space_result = match copy_source.as_ref() {
+                Some(source) => session::copy_spaces_cross(source, &acc, copy_space_folders),
+                None => session::copy_spaces_for_switch(&acc, copy_space_folders),
+            };
+            space_copy_report = Some(match space_result {
+                Ok(report) => report,
+                Err(error) => json!({ "copied": [], "alreadyPresent": [], "errors": [error] }),
+            });
         }
         // 本次复制/同步新留下的未完成操作：不带着不一致的会话内容写认证并启动 App
         // （design §5 / R5）。未完成写入也不在这里被报告成成功——错误已在各自报告里，
